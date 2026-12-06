@@ -13,6 +13,7 @@ use coop_proto::packet::{
     OutfitSync, PeerSaveRestore, PlayerState, ProfileSync, VehicleState, FLAG_IN_VEHICLE,
     FLAG_ON_FOOT, FLAG_SPRINTING,
 };
+use coop_proto::sync::{self as rules, Debounce, VEH_ID_FIRST, VEH_ID_RECEIVER_OWNED};
 use std::f32::consts::{PI, TAU};
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -22,6 +23,19 @@ use std::time::Instant;
 
 const K_ELECT_FRAMES: i64 = 60;
 const K_LOST_FRAMES: i64 = 90;
+
+/// Frames (~1 s at the game's 25-30 fps) Player 2's character/model must stay the same
+/// before the puppet is rebuilt. Stops the delete/respawn churn while they scroll models
+/// or while a story switch is still in progress.
+const P2_IDENT_HOLD_FRAMES: u64 = 25;
+/// Joiner waits this long between automatic "host has this protagonist" switches.
+const CHAR_LOCK_RETRY_FRAMES: u64 = 300;
+/// How long a received save restore may wait for the host's character to be known.
+const RESTORE_WAIT_FRAMES: u64 = 150;
+/// Joiner snaps its clock to the host's when they differ by more than this (game seconds).
+const CLOCK_TOLERANCE_SECS: i32 = 20;
+/// Most of our own vehicles we keep ids for (oldest dropped first).
+const MAX_MY_VEH_IDS: usize = 32;
 
 static TICKING: AtomicBool = AtomicBool::new(false);
 static ORIG_PLAYER_PED_ID: AtomicUsize = AtomicUsize::new(0);
@@ -52,6 +66,13 @@ pub struct SharedBridge {
     pub local_frames: Vec<LocalFrame>,
     pub p2_ped_spawned: bool,
     pub p2_veh_spawned: bool,
+    /// Times the Player 2 puppet was deleted and rebuilt (debug panel / status).
+    pub p2_rebuilds: u64,
+    /// Game frames in which the Player 2 puppet was moved toward the received position.
+    pub p2_moves: u64,
+    /// Joiner: the host's saved data was applied this game session (or there was none), so
+    /// our live cash/character are really ours and safe to report and back up.
+    pub restore_settled: bool,
     pub log_events: Vec<String>,
     pub outbound_transfers: Vec<(u32, i64, String)>,
 
@@ -65,7 +86,11 @@ pub struct SharedBridge {
     pub remote_profile: Option<ProfileSync>,
     pub remote_outfit: Option<OutfitSync>,
     pub pending_peer_restore: Option<PeerSaveRestore>,
+    /// The pending restore came from our own local backup, not from the host.
+    pub pending_restore_is_backup: bool,
     pub host_clock: Option<(u8, u8, u8)>,
+    /// Bumped on every WorldState from the host, so each one is applied exactly once.
+    pub host_clock_seq: u32,
     pub inbound_transfers: Vec<(u32, i64, String)>,
     pub engine_cmds: Vec<MenuCommand>,
 }
@@ -103,6 +128,9 @@ impl SharedBridge {
             local_frames: Vec::new(),
             p2_ped_spawned: false,
             p2_veh_spawned: false,
+            p2_rebuilds: 0,
+            p2_moves: 0,
+            restore_settled: false,
             log_events: Vec::new(),
             outbound_transfers: Vec::new(),
 
@@ -115,7 +143,9 @@ impl SharedBridge {
             remote_profile: None,
             remote_outfit: None,
             pending_peer_restore: None,
+            pending_restore_is_backup: false,
             host_clock: None,
+            host_clock_seq: 0,
             inbound_transfers: Vec::new(),
             engine_cmds: Vec::new(),
         }
@@ -181,6 +211,25 @@ enum P2PerscharJob {
     },
 }
 
+/// What Player 2's puppet is (or should be): their story protagonist, or a plain ped model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PuppetBody {
+    Perschar(u32),
+    Model(u64),
+}
+
+impl PuppetBody {
+    fn describe(self) -> String {
+        match self {
+            PuppetBody::Perschar(h) => char_display_name(h).to_string(),
+            PuppetBody::Model(k) => format!("model 0x{:016X}", k),
+        }
+    }
+}
+
+/// Re-check a locked protagonist this often (frames) instead of every frame.
+const PERSCHAR_RECHECK_FRAMES: u64 = 300;
+
 struct EngineRuntime {
     base: usize,
     role: Role,
@@ -198,6 +247,10 @@ struct EngineRuntime {
     seen_threads: Vec<SeenThread>,
     elected_logged: bool,
     frames_run: u64,
+    /// When the game first ran a script that called the hooked native (diagnoses slow starts).
+    first_hook_logged: bool,
+    /// Character whose empty wardrobe we already explained in the log.
+    wardrobe_diag_for: Option<u32>,
 
     // Local Player 1 state
     prev_local_pos: Option<[f32; 3]>,
@@ -217,11 +270,35 @@ struct EngineRuntime {
     my_personal_veh_blip: i32,
     my_veh_spawner: AsyncSpawnJob,
     next_transfer_id: u32,
-    last_clock_sync_frame: u64,
+    last_host_clock_seq: u32,
+    clock_synced_once: bool,
+
+    // Host save restore (joiner): applied once per game session, after the host's
+    // character is known so it never puts us on the protagonist the host is playing.
+    pending_restore: Option<(PeerSaveRestore, bool, u64)>, // (data, from_backup, frame received)
+    restore_applied_for: Option<String>,
+    /// A restore was applied this session (published to SharedBridge every frame, so a
+    /// busy lock on one frame can't lose it).
+    restore_settled: bool,
+    char_lock_last_frame: Option<u64>,
+
+    // Ids for our own vehicles, so the other player can say "I'm in YOUR car".
+    my_veh_ids: Vec<(Entity, u32)>,
+    next_my_veh_id: u32,
 
     // Remote Player 2 state
     p2_ped: Entity,
     p2_ped_model_key: u64,
+    /// Model we asked for when spawning a non-story puppet (the spawner may fall back to
+    /// another model; comparing against that would rebuild the puppet forever).
+    p2_requested_model: u64,
+    /// Player 2's (character, model), so changes are only acted on once they hold.
+    p2_ident: Debounce<(u32, u64)>,
+    /// (story char, frame): that protagonist isn't unlocked in our save; don't re-check
+    /// every frame.
+    p2_perschar_unavail: Option<(u32, u64)>,
+    p2_rebuilds: u64,
+    p2_moves: u64,
     p2_is_perschar: bool,
     p2_perschar_hash: u32,
     p2_perschar_job: Option<P2PerscharJob>,
@@ -238,6 +315,12 @@ struct EngineRuntime {
 
     p2_veh: Entity,
     p2_veh_model_key: u64,
+    /// The other player's id for the car our copy (`p2_veh`) stands for (0 = unknown).
+    p2_veh_remote_id: u32,
+    /// Id of the car the vehicle spawner is currently creating a copy of.
+    p2_veh_pending_id: u32,
+    /// Model the vehicle spawner was asked for (kept until the spawn finishes).
+    p2_veh_pending_model: u64,
     p2_veh_blip: i32,
     p2_veh_spawner: AsyncSpawnJob,
     p2_veh_spawn_cooldown: u32,
@@ -308,6 +391,8 @@ pub fn install_engine_hook(
             seen_threads: Vec::with_capacity(16),
             elected_logged: false,
             frames_run: 0,
+            first_hook_logged: false,
+            wardrobe_diag_for: None,
             prev_local_pos: None,
             prev_local_time: None,
             prev_local_veh_heading: None,
@@ -324,9 +409,21 @@ pub fn install_engine_hook(
             my_personal_veh_blip: 0,
             my_veh_spawner: AsyncSpawnJob::new(),
             next_transfer_id: 1,
-            last_clock_sync_frame: 0,
+            last_host_clock_seq: 0,
+            clock_synced_once: false,
+            pending_restore: None,
+            restore_applied_for: None,
+            restore_settled: false,
+            char_lock_last_frame: None,
+            my_veh_ids: Vec::new(),
+            next_my_veh_id: VEH_ID_FIRST,
             p2_ped: Entity::NONE,
             p2_ped_model_key: 0,
+            p2_requested_model: 0,
+            p2_ident: Debounce::new(),
+            p2_perschar_unavail: None,
+            p2_rebuilds: 0,
+            p2_moves: 0,
             p2_is_perschar: false,
             p2_perschar_hash: 0,
             p2_perschar_job: None,
@@ -342,6 +439,9 @@ pub fn install_engine_hook(
             p2_last_weapon: 0,
             p2_veh: Entity::NONE,
             p2_veh_model_key: 0,
+            p2_veh_remote_id: 0,
+            p2_veh_pending_id: 0,
+            p2_veh_pending_model: 0,
             p2_veh_blip: 0,
             p2_veh_spawner: AsyncSpawnJob::new(),
             p2_veh_spawn_cooldown: 0,
@@ -399,6 +499,17 @@ impl EngineRuntime {
         let frame = self.natives.get_frame_count();
         if frame <= 0 || frame == self.last_frame {
             return;
+        }
+        if !self.first_hook_logged {
+            // Until the game runs a script that asks for the player ped, co-op cannot start.
+            // Logging this moment shows whether a slow start is the game still loading.
+            if let Ok(mut sh) = SHARED.try_lock() {
+                self.first_hook_logged = true;
+                sh.push_event(format!(
+                    "Game scripts started (game frame {}). Picking the script thread to run co-op on...",
+                    frame
+                ));
+            }
         }
         let thread = self.natives.get_id_of_this_thread();
         if thread <= 0 || !self.elect_thread(frame, thread) {
@@ -464,6 +575,7 @@ impl EngineRuntime {
             remote_outfit,
             pending_restore,
             host_clock,
+            host_clock_seq,
             inbound_transfers,
             cmds,
         ) = match SHARED.try_lock() {
@@ -479,7 +591,10 @@ impl EngineRuntime {
                 }
                 let txs = std::mem::take(&mut sh.inbound_transfers);
                 let cmds = std::mem::take(&mut sh.engine_cmds);
-                let restore = sh.pending_peer_restore.take();
+                let restore = sh
+                    .pending_peer_restore
+                    .take()
+                    .map(|r| (r, std::mem::take(&mut sh.pending_restore_is_backup)));
                 (
                     sh.role,
                     sh.local_player_name.clone(),
@@ -490,6 +605,7 @@ impl EngineRuntime {
                     sh.remote_outfit.clone(),
                     restore,
                     sh.host_clock,
+                    sh.host_clock_seq,
                     txs,
                     cmds,
                 )
@@ -501,6 +617,18 @@ impl EngineRuntime {
         let (remote_player, remote_vehicle) = match crate::remote::sample_for_game_frame() {
             Some((p, v)) => (p.or(remote_player), v.or(remote_vehicle)),
             None => (remote_player, remote_vehicle),
+        };
+        // Has Player 2's character/model stayed the same long enough to act on?
+        let p2_ident_stable = match remote_player.as_ref() {
+            Some(rp) => self.p2_ident.update(
+                (rp.char_hash, rp.model_key),
+                self.frames_run,
+                P2_IDENT_HOLD_FRAMES,
+            ),
+            None => {
+                self.p2_ident.reset();
+                false
+            }
         };
         self.role = cur_role;
         if !cur_player_name.is_empty() && cur_player_name != self.player_name {
@@ -539,8 +667,10 @@ impl EngineRuntime {
                 }
 
                 // Keep parked original story ped tucked underground while borrowing an NPC model
+                // (Not while Player 2's puppet is using that story ped as their body.)
                 if self.saved_story_ped.is_valid()
                     && self.saved_story_ped != me
+                    && self.saved_story_ped != self.p2_ped
                     && self.frames_run % 60 == 0
                     && self.natives.does_entity_exist(self.saved_story_ped)
                 {
@@ -600,10 +730,11 @@ impl EngineRuntime {
                                 break;
                             }
                         }
+                        let net_id = self.vehicle_net_id_for(veh);
                         local_veh_state = Some(VehicleState {
                             seq: self.frames_run as u32,
                             tick_ms: 0,
-                            net_id: 1,
+                            net_id,
                             model_key: vmodel,
                             pos: vpos,
                             vel: local_vel,
@@ -620,10 +751,11 @@ impl EngineRuntime {
                         && self.natives.does_entity_exist(self.my_personal_veh)
                     {
                         if let Some(vpos) = self.natives.get_entity_coords(self.my_personal_veh) {
+                            let net_id = self.my_vehicle_id(self.my_personal_veh);
                             local_veh_state = Some(VehicleState {
                                 seq: self.frames_run as u32,
                                 tick_ms: 0,
-                                net_id: 1,
+                                net_id,
                                 model_key: self.natives.get_entity_model(self.my_personal_veh),
                                 pos: vpos.to_arr(),
                                 vel: [0.0, 0.0, 0.0],
@@ -659,69 +791,79 @@ impl EngineRuntime {
                     captured.outfit_hash,
                     captured.worn_items.len()
                 ));
+                // Clothes sync has found nothing to send so far: log where reading stops,
+                // once per character, so the cause shows up in the next session's log.
+                if captured.worn_items.is_empty()
+                    && captured.outfit_hash == 0
+                    && self.wardrobe_diag_for != Some(captured.char_hash)
+                {
+                    self.wardrobe_diag_for = Some(captured.char_hash);
+                    events.push(format!(
+                        "Clothes sync check ({}): {}",
+                        char_display_name(captured.char_hash),
+                        wardrobe::diagnose(&self.natives, me)
+                    ));
+                }
                 self.last_local_outfit = Some(captured);
                 outfit_dirty = true;
             }
         }
 
-        // 3. Apply Host-Authoritative PeerSaveRestore when Joiner reconnects to Host!
-        if let Some(restore) = pending_restore {
-            if has_live_player {
-                if let Some(bal) = profile::set_exact_live_balances(
-                    self.base,
-                    restore.wallet_cash,
-                    restore.bank_cash,
-                    restore.stash_cash,
-                ) {
-                    self.profile.update_balances(&bal);
-                }
-                if restore.personal_vehicle_key != 0 {
-                    let vname = if restore.personal_vehicle_name.is_empty() {
-                        format!("0x{:016X}", restore.personal_vehicle_key)
-                    } else {
-                        restore.personal_vehicle_name.clone()
-                    };
-                    self.profile
-                        .set_personal_vehicle(restore.personal_vehicle_key, vname);
-                }
-                self.profile.set_weapon_loadout(restore.weapon_loadout_idx);
-                self.natives
-                    .give_weapon_loadout_by_idx(me, restore.weapon_loadout_idx as usize);
+        // 3. Host save restore (joiner). Applied ONCE per game session: re-applying it on every
+        //    reconnect switched our character back and forth and reset cash earned since.
+        //    It waits until our player exists and the host's character is known, so it never
+        //    puts us on the protagonist the host is playing.
 
-                // Restore character if host saved Jason or Lucia and we're currently the other
-                if (restore.char_hash == CHAR_JASON || restore.char_hash == CHAR_LUCIA)
-                    && restore.char_hash != self.local_char_hash
+        if let Some((restore, from_backup)) = pending_restore {
+            let already = !peer_name.is_empty()
+                && self.restore_applied_for.as_deref() == Some(peer_name.as_str());
+            if already {
+                events.push(format!(
+                    "Ignored a repeated save restore from '{}' (already applied this game session)",
+                    peer_name
+                ));
+            } else {
+                self.pending_restore = Some((restore, from_backup, self.frames_run));
+            }
+        }
+        if !peer_connected {
+            // Dropped before it could be applied; the host sends it again on reconnect.
+            self.pending_restore = None;
+        }
+        let restore_ready = match &self.pending_restore {
+            Some((_, _, received)) => {
+                has_live_player
+                    && self.local_char_job.is_none()
+                    && (remote_player.is_some()
+                        || self.frames_run.saturating_sub(*received) >= RESTORE_WAIT_FRAMES)
+            }
+            None => false,
+        };
+        if restore_ready {
+            if let Some((restore, from_backup, _)) = self.pending_restore.take() {
+                // Checked again here: the host's name may not have been known yet when the
+                // restore arrived.
+                if !peer_name.is_empty()
+                    && self.restore_applied_for.as_deref() == Some(peer_name.as_str())
                 {
-                    self.start_switch_story(restore.char_hash, local_pos, local_heading, &mut events);
-                } else if !restore.worn_items.is_empty() && self.local_char_hash != 0 {
-                    let os = OutfitSync {
-                        char_hash: self.local_char_hash,
-                        model_key: restore.model_key,
-                        outfit_hash: restore.outfit_hash,
-                        worn_items: restore.worn_items.clone(),
-                    };
-                    let (applied, _, _) = wardrobe::apply_outfit_to_inventory(
-                        &self.natives,
+                    events.push(format!(
+                        "Ignored a repeated save restore from '{}' (already applied this game session)",
+                        peer_name
+                    ));
+                } else {
+                    let host_char = remote_player.as_ref().map(|r| r.char_hash).unwrap_or(0);
+                    self.apply_restore(
+                        restore,
+                        from_backup,
                         me,
-                        self.local_char_hash,
-                        &os,
+                        local_pos,
+                        local_heading,
+                        host_char,
+                        &peer_name,
+                        &mut events,
                     );
-                    if applied {
-                        self.start_local_clothes_rebuild(
-                            self.local_char_hash,
-                            local_pos,
-                            local_heading,
-                            &mut events,
-                        );
-                    }
                 }
-
-                let msg = format!(
-                    "Host restored your save! Wallet=${} Bank=${} Car='{}'",
-                    restore.wallet_cash, restore.bank_cash, self.profile.personal_vehicle_name
-                );
-                overlay::set_toast(msg.clone());
-                events.push(msg);
+                self.restore_settled = true;
             }
         }
 
@@ -796,15 +938,74 @@ impl EngineRuntime {
             }
         }
 
-        // 7. World clock sync (Joiner follows Host)
+        // 7. World clock: the host's time wins. Each WorldState is checked once, right after
+        //    it arrives (so it is at most a frame or two old), and the joiner's clock is set
+        //    to it whenever they are more than CLOCK_TOLERANCE_SECS game seconds apart.
         if self.role == Role::Join && peer_connected {
-            if let Some((hh, hm, hs)) = host_clock {
-                if self.frames_run.saturating_sub(self.last_clock_sync_frame) >= 300 {
-                    let cur_mins = (local_clock.0 as i32) * 60 + (local_clock.1 as i32);
-                    let host_mins = (hh as i32) * 60 + (hm as i32);
-                    if (cur_mins - host_mins).abs() > 2 {
-                        self.natives.set_clock_time(hh, hm, hs);
-                        self.last_clock_sync_frame = self.frames_run;
+            if let Some(hc) = host_clock {
+                if host_clock_seq != self.last_host_clock_seq {
+                    self.last_host_clock_seq = host_clock_seq;
+                    let valid = hc.0 < 24 && hc.1 < 60 && hc.2 < 60;
+                    let diff = rules::clock_diff_secs(local_clock, hc);
+                    if valid && diff.abs() > CLOCK_TOLERANCE_SECS {
+                        self.natives.set_clock_time(hc.0, hc.1, hc.2);
+                        if !self.clock_synced_once || diff.abs() > 10 * 60 {
+                            events.push(format!(
+                                "World clock set to the host's time {:02}:{:02}:{:02} (we were {} s {})",
+                                hc.0,
+                                hc.1,
+                                hc.2,
+                                diff.abs(),
+                                if diff > 0 { "ahead" } else { "behind" }
+                            ));
+                        }
+                        self.clock_synced_once = true;
+                    }
+                }
+            }
+        }
+
+        // 7b. Character lock (joiner). Both games load the same story save, so each world has
+        //     one Jason and one Lucia. The host keeps the protagonist it plays; if we are on
+        //     the same one, we move to the other (or to an NPC if the other isn't unlocked).
+        if self.role == Role::Join
+            && peer_connected
+            && has_live_player
+            && p2_ident_stable
+            && self.local_char_job.is_none()
+            && self.pending_restore.is_none()
+            && !self.local_npc_spawner.is_busy()
+        {
+            if let Some(rp) = remote_player.as_ref() {
+                let due = self
+                    .char_lock_last_frame
+                    .map_or(true, |f| self.frames_run.saturating_sub(f) >= CHAR_LOCK_RETRY_FRAMES);
+                if due && rules::joiner_conflicts_with_host(rp.char_hash, self.local_char_hash) {
+                    self.char_lock_last_frame = Some(self.frames_run);
+                    let host_lbl = if peer_name.is_empty() { "The host" } else { peer_name.as_str() };
+                    let taken = char_display_name(rp.char_hash);
+                    let other = rules::other_story_char(rp.char_hash);
+                    let pc = self.natives.create_persistent_character(other);
+                    if self.natives.is_persistent_character_valid(pc) {
+                        let msg = format!(
+                            "{} is playing {} - switching you to {}",
+                            host_lbl,
+                            taken,
+                            char_display_name(other)
+                        );
+                        overlay::set_toast(msg.clone());
+                        events.push(msg);
+                        self.start_switch_story(other, local_pos, local_heading, &mut events);
+                    } else {
+                        let msg = format!(
+                            "{} is playing {} and {} isn't unlocked in this save - switching you to an NPC",
+                            host_lbl,
+                            taken,
+                            char_display_name(other)
+                        );
+                        overlay::set_toast(msg.clone());
+                        events.push(msg);
+                        self.start_switch_npc(0, me, local_pos, local_heading);
                     }
                 }
             }
@@ -819,8 +1020,12 @@ impl EngineRuntime {
                 remote_player.as_ref(),
                 remote_vehicle.as_ref(),
                 remote_outfit.as_ref(),
+                p2_ident_stable,
                 &mut events,
             );
+        }
+        if self.frames_run % 120 == 0 {
+            self.prune_my_vehicle_ids();
         }
 
         // 9. Push updated state back to SharedBridge
@@ -865,6 +1070,11 @@ impl EngineRuntime {
             }
             sh.p2_ped_spawned = p2_ped_alive;
             sh.p2_veh_spawned = p2_veh_alive;
+            sh.p2_rebuilds = self.p2_rebuilds;
+            sh.p2_moves = self.p2_moves;
+            if self.restore_settled {
+                sh.restore_settled = true;
+            }
             for ev in events {
                 sh.push_event(ev);
             }
@@ -895,39 +1105,48 @@ impl EngineRuntime {
             return;
         }
         match cmd {
-            MenuCommand::SwitchToJason => {
-                self.start_switch_story(CHAR_JASON, local_pos, local_heading, events);
-            }
-            MenuCommand::SwitchToLucia => {
-                self.start_switch_story(CHAR_LUCIA, local_pos, local_heading, events);
+            MenuCommand::SwitchToJason | MenuCommand::SwitchToLucia => {
+                let target = if matches!(cmd, MenuCommand::SwitchToJason) {
+                    CHAR_JASON
+                } else {
+                    CHAR_LUCIA
+                };
+                if self.story_char_taken_by_host(target, peer_connected, remote_player) {
+                    overlay::set_toast(format!(
+                        "{} is playing {} - the host keeps their character",
+                        if peer_name.is_empty() { "The host" } else { peer_name },
+                        char_display_name(target)
+                    ));
+                } else {
+                    self.start_switch_story(target, local_pos, local_heading, events);
+                }
             }
             MenuCommand::SwitchToNpc(idx) => {
-                let (label, model_name) = NPC_PED_PRESETS
-                    .get(idx)
-                    .copied()
-                    .unwrap_or(NPC_PED_PRESETS[0]);
-                if !self.saved_story_ped.is_valid() {
-                    self.saved_story_ped = me;
-                }
-                let key = model_key(model_name);
-                self.local_npc_spawner.start(
-                    &self.natives,
-                    SpawnKind::Ped,
-                    key,
-                    model_key(DEFAULT_P2_PED_MODEL),
-                    Vec3::from_arr(local_pos),
-                    local_heading,
-                );
-                self.local_char_job = Some(LocalCharJob::SwitchNpc {
-                    label: label.to_string(),
-                });
-                overlay::set_toast(format!("Switching to {}...", label));
+                self.start_switch_npc(idx, me, local_pos, local_heading);
             }
             MenuCommand::RestoreStoryChar => {
-                if self.saved_story_ped.is_valid()
+                let orig_char = if self.saved_story_ped.is_valid() {
+                    wardrobe::detect_story_char(&self.natives, self.saved_story_ped)
+                } else {
+                    0
+                };
+                if self.story_char_taken_by_host(orig_char, peer_connected, remote_player) {
+                    overlay::set_toast(format!(
+                        "{} is playing {} - the host keeps their character",
+                        if peer_name.is_empty() { "The host" } else { peer_name },
+                        char_display_name(orig_char)
+                    ));
+                } else if self.saved_story_ped.is_valid()
                     && self.natives.does_entity_exist(self.saved_story_ped)
                 {
                     let orig = self.saved_story_ped;
+                    if self.p2_ped == orig {
+                        // Player 2's puppet was wearing our parked story ped: hand it back.
+                        self.release_p2_ped();
+                        self.natives.clear_ped_tasks_immediately(orig);
+                    }
+                    // Parking it (NPC switch) or a puppet made it invincible; we play it again.
+                    self.natives.set_entity_invincible(orig, false);
                     self.natives.freeze_entity_position(orig, false);
                     self.natives.set_entity_collision(orig, true);
                     self.natives.set_entity_visible(orig, true);
@@ -1022,7 +1241,10 @@ impl EngineRuntime {
             MenuCommand::SaveCurrentVehicle => {
                 if local_in_veh {
                     let veh = self.natives.get_vehicle_ped_is_using(me);
-                    if veh.is_valid() {
+                    if veh.is_valid() && veh == self.p2_veh {
+                        // That car is our copy of Player 2's car; their game moves it.
+                        overlay::set_toast("This is Player 2's car - get in your own car to save it");
+                    } else if veh.is_valid() {
                         let key = self.natives.get_entity_model(veh);
                         self.profile
                             .set_personal_vehicle(key, format!("car_0x{:08X}", key as u32));
@@ -1152,6 +1374,280 @@ impl EngineRuntime {
         ));
     }
 
+    /// Starts switching the local player to NPC preset `idx` (parks our story ped).
+    fn start_switch_npc(&mut self, idx: usize, me: Entity, local_pos: [f32; 3], local_heading: f32) {
+        if self.local_npc_spawner.is_busy() {
+            return;
+        }
+        let (label, model_name) = NPC_PED_PRESETS
+            .get(idx)
+            .copied()
+            .unwrap_or(NPC_PED_PRESETS[0]);
+        if !self.saved_story_ped.is_valid() {
+            self.saved_story_ped = me;
+        }
+        let key = model_key(model_name);
+        self.local_npc_spawner.start(
+            &self.natives,
+            SpawnKind::Ped,
+            key,
+            model_key(DEFAULT_P2_PED_MODEL),
+            Vec3::from_arr(local_pos),
+            local_heading,
+        );
+        self.local_char_job = Some(LocalCharJob::SwitchNpc {
+            label: label.to_string(),
+        });
+        overlay::set_toast(format!("Switching to {}...", label));
+    }
+
+    /// Joiner only: the host is playing this protagonist right now, so we may not take it.
+    fn story_char_taken_by_host(
+        &self,
+        char_hash: u32,
+        peer_connected: bool,
+        remote_player: Option<&PlayerState>,
+    ) -> bool {
+        self.role == Role::Join
+            && peer_connected
+            && remote_player.map_or(false, |rp| rules::joiner_conflicts_with_host(rp.char_hash, char_hash))
+    }
+
+    /// Applies what the host saved for us (cash, car, weapons, character, clothes). Position is
+    /// saved by the host but not restored automatically: in co-op you usually want to be near
+    /// the host, and jumping to an old spot can drop you somewhere the map isn't loaded yet.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_restore(
+        &mut self,
+        restore: PeerSaveRestore,
+        from_backup: bool,
+        me: Entity,
+        local_pos: [f32; 3],
+        local_heading: f32,
+        host_char: u32,
+        host_name: &str,
+        events: &mut Vec<String>,
+    ) {
+        if let Some(bal) = profile::set_exact_live_balances(
+            self.base,
+            restore.wallet_cash,
+            restore.bank_cash,
+            restore.stash_cash,
+        ) {
+            self.profile.update_balances(&bal);
+        }
+        if restore.personal_vehicle_key != 0 {
+            let vname = if restore.personal_vehicle_name.is_empty() {
+                format!("0x{:016X}", restore.personal_vehicle_key)
+            } else {
+                restore.personal_vehicle_name.clone()
+            };
+            self.profile
+                .set_personal_vehicle(restore.personal_vehicle_key, vname);
+        }
+        self.profile.set_weapon_loadout(restore.weapon_loadout_idx);
+        self.natives
+            .give_weapon_loadout_by_idx(me, restore.weapon_loadout_idx as usize);
+        if restore.weapon_hash != 0 {
+            self.natives.set_current_ped_weapon(me, restore.weapon_hash);
+        }
+
+        // Character: the saved protagonist, unless the host is playing it right now
+        // (then the character lock puts us on the other one).
+        if rules::is_story_char(restore.char_hash) && restore.char_hash != self.local_char_hash {
+            if rules::joiner_conflicts_with_host(host_char, restore.char_hash) {
+                events.push(format!(
+                    "Your saved character {} is being played by the host - keeping you off it",
+                    char_display_name(restore.char_hash)
+                ));
+            } else {
+                self.start_switch_story(restore.char_hash, local_pos, local_heading, events);
+            }
+        } else if !restore.worn_items.is_empty() && self.local_char_hash != 0 {
+            let os = OutfitSync {
+                char_hash: self.local_char_hash,
+                model_key: restore.model_key,
+                outfit_hash: restore.outfit_hash,
+                worn_items: restore.worn_items.clone(),
+            };
+            let (applied, _, _) =
+                wardrobe::apply_outfit_to_inventory(&self.natives, me, self.local_char_hash, &os);
+            if applied {
+                self.start_local_clothes_rebuild(self.local_char_hash, local_pos, local_heading, events);
+            }
+        }
+
+        self.restore_applied_for = Some(host_name.to_string());
+        let msg = if from_backup {
+            format!(
+                "Host had no save for you - restored your local backup (Wallet=${} Bank=${})",
+                restore.wallet_cash, restore.bank_cash
+            )
+        } else {
+            format!(
+                "Host restored your save! Wallet=${} Bank=${} Car='{}'",
+                restore.wallet_cash, restore.bank_cash, self.profile.personal_vehicle_name
+            )
+        };
+        overlay::set_toast(msg.clone());
+        events.push(msg);
+    }
+
+    /// Our own id for one of our vehicles (handed out on first use).
+    fn my_vehicle_id(&mut self, veh: Entity) -> u32 {
+        if let Some(&(_, id)) = self.my_veh_ids.iter().find(|(e, _)| *e == veh) {
+            return id;
+        }
+        let id = self.next_my_veh_id;
+        // Stay clear of the flag bit and of the legacy id (1) when wrapping.
+        self.next_my_veh_id = match self.next_my_veh_id.wrapping_add(1) & !VEH_ID_RECEIVER_OWNED {
+            n if n < VEH_ID_FIRST => VEH_ID_FIRST,
+            n => n,
+        };
+        if self.my_veh_ids.len() >= MAX_MY_VEH_IDS {
+            self.my_veh_ids.remove(0);
+        }
+        self.my_veh_ids.push((veh, id));
+        id
+    }
+
+    /// The id to send for the vehicle we are sitting in: if it is our copy of Player 2's car,
+    /// name THEIR car (so their game seats us in the real one instead of making a copy).
+    fn vehicle_net_id_for(&mut self, veh: Entity) -> u32 {
+        if veh == self.p2_veh && self.p2_veh_remote_id >= VEH_ID_FIRST {
+            VEH_ID_RECEIVER_OWNED | self.p2_veh_remote_id
+        } else {
+            self.my_vehicle_id(veh)
+        }
+    }
+
+    /// One of our own vehicles by the id we gave it, if it still exists.
+    fn my_vehicle_by_id(&self, id: u32) -> Option<Entity> {
+        self.my_veh_ids
+            .iter()
+            .find(|(_, i)| *i == id)
+            .map(|(e, _)| *e)
+            .filter(|e| self.natives.does_entity_exist(*e))
+    }
+
+    fn prune_my_vehicle_ids(&mut self) {
+        let natives = &self.natives;
+        self.my_veh_ids.retain(|(e, _)| natives.does_entity_exist(*e));
+    }
+
+    /// Lets go of the puppet: deletes a spawned ped, re-parks our own story ped if the puppet
+    /// was wearing it, and leaves a story protagonist to the game.
+    fn release_p2_ped(&mut self) {
+        self.natives.remove_blip(&mut self.p2_ped_blip);
+        if self.p2_ped.is_valid() && self.natives.does_entity_exist(self.p2_ped) {
+            if !self.p2_is_perschar {
+                self.natives.delete_ped(self.p2_ped);
+            } else if self.p2_ped == self.saved_story_ped {
+                self.natives.clear_ped_tasks_immediately(self.p2_ped);
+                self.natives.set_entity_visible(self.p2_ped, false);
+                self.natives.set_entity_collision(self.p2_ped, false);
+                self.natives.freeze_entity_position(self.p2_ped, true);
+            }
+        }
+        self.p2_ped = Entity::NONE;
+        self.p2_is_perschar = false;
+        self.p2_perschar_hash = 0;
+        self.p2_ped_model_key = 0;
+        self.p2_requested_model = 0;
+        self.p2_last_applied_outfit = None;
+        self.p2_last_task_target = None;
+        self.p2_last_moving = false;
+        self.p2_last_weapon = 0;
+    }
+
+    fn current_body(&self) -> PuppetBody {
+        if self.p2_is_perschar {
+            PuppetBody::Perschar(self.p2_perschar_hash)
+        } else {
+            PuppetBody::Model(self.p2_requested_model)
+        }
+    }
+
+    /// What Player 2's puppet should be: their protagonist when it is free in our world and
+    /// unlocked in our save, otherwise a plain ped of their model.
+    fn desired_body(&mut self, rp: &PlayerState) -> PuppetBody {
+        let model = if rp.model_key != 0 {
+            rp.model_key
+        } else {
+            model_key(DEFAULT_P2_PED_MODEL)
+        };
+        if !rules::is_story_char(rp.char_hash) || rp.char_hash == self.local_char_hash {
+            return PuppetBody::Model(model);
+        }
+        if let Some((h, f)) = self.p2_perschar_unavail {
+            if h == rp.char_hash && self.frames_run.saturating_sub(f) < PERSCHAR_RECHECK_FRAMES {
+                return PuppetBody::Model(model);
+            }
+        }
+        let pc = self.natives.create_persistent_character(rp.char_hash);
+        if self.natives.is_persistent_character_valid(pc) {
+            self.p2_perschar_unavail = None;
+            PuppetBody::Perschar(rp.char_hash)
+        } else {
+            self.p2_perschar_unavail = Some((rp.char_hash, self.frames_run));
+            PuppetBody::Model(model)
+        }
+    }
+
+    /// The seat to put Player 2 in: the one they use, or the first free one of the common
+    /// seats if that is taken (never pulls the local player or anyone else out).
+    fn pick_seat(&self, veh: Entity, wanted: i32) -> Option<i32> {
+        let free_for_p2 = |seat: i32| {
+            let who = self.natives.get_ped_in_vehicle_seat(veh, seat);
+            who == self.p2_ped || !who.is_valid() || !self.natives.does_entity_exist(who)
+        };
+        if free_for_p2(wanted) {
+            return Some(wanted);
+        }
+        [-1, 0, 1, 2].iter().copied().find(|&s| s != wanted && free_for_p2(s))
+    }
+
+    /// Moves a vehicle along the path the other player is driving it (or parks it where they
+    /// left it). Used for our copy of their car, and for our car while they drive it.
+    fn drive_toward(&self, veh: Entity, rv: &VehicleState) {
+        let cur = self
+            .natives
+            .get_entity_coords(veh)
+            .map(|v| v.to_arr())
+            .unwrap_or(rv.pos);
+        if rv.occupied {
+            let dist = dist3(cur, rv.pos);
+            if dist > 10.0 {
+                self.natives
+                    .set_entity_coords_no_offset(veh, Vec3::from_arr(rv.pos));
+                self.natives.set_entity_heading(veh, rv.heading);
+                self.natives.set_entity_velocity(veh, Vec3::from_arr(rv.vel));
+            } else if rv.speed < 0.25 && dist < 0.8 {
+                self.natives
+                    .set_entity_velocity(veh, Vec3::from_arr([0.0, 0.0, 0.0]));
+                let cur_h = self.natives.get_entity_heading(veh);
+                self.natives
+                    .set_entity_heading(veh, lerp_angle_rad(cur_h, rv.heading, 0.35));
+            } else {
+                let corr = [
+                    (rv.pos[0] - cur[0]) * 3.5,
+                    (rv.pos[1] - cur[1]) * 3.5,
+                    (rv.pos[2] - cur[2]).clamp(-2.5, 2.5) * 1.8,
+                ];
+                let v_cmd = [rv.vel[0] + corr[0], rv.vel[1] + corr[1], rv.vel[2] + corr[2]];
+                self.natives.set_entity_velocity(veh, Vec3::from_arr(v_cmd));
+                let cur_h = self.natives.get_entity_heading(veh);
+                self.natives
+                    .set_entity_heading(veh, lerp_angle_rad(cur_h, rv.heading, 0.42));
+                self.natives.set_vehicle_steer_bias(veh, rv.steer);
+            }
+        } else if dist3(cur, rv.pos) > 12.0 {
+            self.natives
+                .set_entity_coords_no_offset(veh, Vec3::from_arr(rv.pos));
+            self.natives.set_entity_heading(veh, rv.heading);
+        }
+    }
+
     fn start_switch_story(
         &mut self,
         char_hash: u32,
@@ -1243,11 +1739,12 @@ impl EngineRuntime {
                 if self.natives.does_entity_exist(target) {
                     // If P2 was currently borrowing this protagonist, release P2's handle first
                     if self.p2_ped == target {
-                        self.p2_ped = Entity::NONE;
-                        self.p2_is_perschar = false;
-                        self.p2_perschar_hash = 0;
-                        self.natives.remove_blip(&mut self.p2_ped_blip);
+                        self.release_p2_ped();
+                        // It was a puppet: drop its scripted walk before we play it.
+                        self.natives.clear_ped_tasks_immediately(target);
                     }
+                    // Puppets and parked story peds are made invincible; we play this one.
+                    self.natives.set_entity_invincible(target, false);
                     self.natives.freeze_entity_position(target, false);
                     self.natives.set_entity_collision(target, true);
                     self.natives.set_entity_visible(target, true);
@@ -1331,7 +1828,11 @@ impl EngineRuntime {
                         }
                         self.borrowed_npc_ped = npc;
 
-                        if self.saved_story_ped.is_valid() && self.saved_story_ped != npc {
+                        // Park our story ped, unless Player 2's puppet is wearing it.
+                        if self.saved_story_ped.is_valid()
+                            && self.saved_story_ped != npc
+                            && self.saved_story_ped != self.p2_ped
+                        {
                             self.natives.set_entity_visible(self.saved_story_ped, false);
                             self.natives
                                 .set_entity_collision(self.saved_story_ped, false);
@@ -1475,15 +1976,17 @@ impl EngineRuntime {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn sync_player2(
         &mut self,
         local_me: Entity,
         remote_player: Option<&PlayerState>,
         remote_vehicle: Option<&VehicleState>,
         remote_outfit: Option<&OutfitSync>,
+        ident_stable: bool,
         events: &mut Vec<String>,
     ) {
-        // --- A. Player 2 Ped spawning (supports real Jason/Lucia PERSCHAR + custom NPC models!) ---
+        // --- A. Player 2's body (puppet ped: their Jason/Lucia, or a ped of their model) ---
         let p2_alive = self.p2_ped.is_valid() && self.natives.does_entity_exist(self.p2_ped);
         if !p2_alive {
             self.p2_ped = Entity::NONE;
@@ -1492,44 +1995,50 @@ impl EngineRuntime {
             self.natives.remove_blip(&mut self.p2_ped_blip);
         }
 
-        // Check if P2 switched character (e.g., Jason <-> Lucia or NPC model swap)
         if let Some(rp) = remote_player {
-            let same_story_char = (rp.char_hash == CHAR_JASON || rp.char_hash == CHAR_LUCIA)
-                && rp.char_hash == self.local_char_hash;
-            if same_story_char && !self.p2_same_char_notified {
+            // Both on the same protagonist: the joiner's game moves the joiner off it (see the
+            // character lock). Until then keep the puppet we have instead of rebuilding it.
+            let same_story_char =
+                rules::is_story_char(rp.char_hash) && rp.char_hash == self.local_char_hash;
+            if same_story_char && ident_stable && !self.p2_same_char_notified {
                 self.p2_same_char_notified = true;
-                let other = if self.local_char_hash == CHAR_JASON {
-                    "Lucia"
-                } else {
-                    "Jason"
-                };
-                overlay::set_toast(format!(
-                    "Both on {}! Press F5 -> {} for full clothes sync",
-                    char_display_name(self.local_char_hash),
+                let other = char_display_name(rules::other_story_char(rp.char_hash));
+                if self.role == Role::Host {
+                    overlay::set_toast(format!(
+                        "Player 2 is also on {} - their game moves them to {}",
+                        char_display_name(rp.char_hash),
+                        other
+                    ));
+                }
+                events.push(format!(
+                    "Both players are on {} (the host keeps it, the joiner moves to {})",
+                    char_display_name(rp.char_hash),
                     other
                 ));
             } else if !same_story_char {
                 self.p2_same_char_notified = false;
             }
-            let want_perschar = (rp.char_hash == CHAR_JASON || rp.char_hash == CHAR_LUCIA)
-                && rp.char_hash != self.local_char_hash;
-            if p2_alive {
-                let char_changed = if want_perschar {
-                    !self.p2_is_perschar || self.p2_perschar_hash != rp.char_hash
-                } else {
-                    self.p2_is_perschar
-                        || (rp.model_key != 0 && self.p2_ped_model_key != 0 && self.p2_ped_model_key != rp.model_key)
-                };
-                if char_changed && self.p2_perschar_job.is_none() && !self.p2_ped_spawner.is_busy() {
-                    self.natives.remove_blip(&mut self.p2_ped_blip);
-                    if !self.p2_is_perschar {
-                        self.natives.delete_ped(self.p2_ped);
+
+            // Rebuild only once their character/model has held for a moment.
+            if p2_alive
+                && ident_stable
+                && !same_story_char
+                && self.p2_perschar_job.is_none()
+                && !self.p2_ped_spawner.is_busy()
+            {
+                let current = self.current_body();
+                let still_right = current == PuppetBody::Perschar(rp.char_hash);
+                if !still_right {
+                    let want = self.desired_body(rp);
+                    if want != current {
+                        events.push(format!(
+                            "Rebuilding Player 2: {} -> {}",
+                            current.describe(),
+                            want.describe()
+                        ));
+                        self.release_p2_ped();
+                        self.p2_rebuilds += 1;
                     }
-                    self.p2_ped = Entity::NONE;
-                    self.p2_is_perschar = false;
-                    self.p2_perschar_hash = 0;
-                    self.p2_ped_model_key = 0;
-                    self.p2_last_applied_outfit = None;
                 }
             }
 
@@ -1537,49 +2046,43 @@ impl EngineRuntime {
             if !alive_now && self.p2_perschar_job.is_none() && !self.p2_ped_spawner.is_busy() {
                 if self.p2_ped_spawn_cooldown > 0 {
                     self.p2_ped_spawn_cooldown -= 1;
-                } else if is_valid_world_pos(rp.pos) {
-                    if want_perschar {
-                        let pc = self.natives.create_persistent_character(rp.char_hash);
-                        if self.natives.is_persistent_character_valid(pc) {
-                            let existing = self.natives.get_perschar_ped_index(pc);
-                            if !self.natives.does_entity_exist(existing) {
-                                let _ = self.natives.force_spawn_perschar(pc);
+                } else if ident_stable && is_valid_world_pos(rp.pos) {
+                    match self.desired_body(rp) {
+                        PuppetBody::Perschar(char_hash) => {
+                            let pc = self.natives.create_persistent_character(char_hash);
+                            if self.natives.is_persistent_character_valid(pc) {
+                                let existing = self.natives.get_perschar_ped_index(pc);
+                                if !self.natives.does_entity_exist(existing) {
+                                    let _ = self.natives.force_spawn_perschar(pc);
+                                }
+                                self.p2_perschar_job = Some(P2PerscharJob::Spawning {
+                                    char_hash,
+                                    pc,
+                                    frames: 0,
+                                });
+                                events.push(format!(
+                                    "Claiming persistent {} for Player 2...",
+                                    char_display_name(char_hash)
+                                ));
+                            } else {
+                                self.p2_ped_spawn_cooldown = 30;
                             }
-                            self.p2_perschar_job = Some(P2PerscharJob::Spawning {
-                                char_hash: rp.char_hash,
-                                pc,
-                                frames: 0,
-                            });
-                            events.push(format!(
-                                "Claiming persistent {} for Player 2...",
-                                char_display_name(rp.char_hash)
-                            ));
-                        } else {
-                            // Story hasn't unlocked the other protagonist yet -> fall back to async ped model
-                            let fallback = model_key(DEFAULT_P2_PED_MODEL);
+                        }
+                        PuppetBody::Model(model) => {
+                            self.p2_requested_model = model;
                             self.p2_ped_spawner.start(
                                 &self.natives,
                                 SpawnKind::Ped,
-                                rp.model_key,
-                                fallback,
+                                model,
+                                model_key(DEFAULT_P2_PED_MODEL),
                                 Vec3::from_arr(rp.pos),
                                 rp.heading,
                             );
+                            events.push(format!(
+                                "Spawning Player 2 ped (model=0x{:016X})...",
+                                model
+                            ));
                         }
-                    } else {
-                        let fallback = model_key(DEFAULT_P2_PED_MODEL);
-                        self.p2_ped_spawner.start(
-                            &self.natives,
-                            SpawnKind::Ped,
-                            rp.model_key,
-                            fallback,
-                            Vec3::from_arr(rp.pos),
-                            rp.heading,
-                        );
-                        events.push(format!(
-                            "Spawning Player 2 ped (model=0x{:016X})...",
-                            if rp.model_key != 0 { rp.model_key } else { fallback }
-                        ));
                     }
                 }
             }
@@ -1596,6 +2099,9 @@ impl EngineRuntime {
                     let ped = self.natives.get_perschar_ped_index(pc);
                     if self.natives.does_entity_exist(ped) && ped != local_me {
                         self.natives.harden_puppet_ped(ped);
+                        // It may be our own parked story ped (frozen, no collision).
+                        self.natives.freeze_entity_position(ped, false);
+                        self.natives.set_entity_collision(ped, true);
                         self.natives.give_basic_weapon_loadout(ped);
                         if let Some(rp) = remote_player {
                             if is_valid_world_pos(rp.pos) {
@@ -1609,6 +2115,8 @@ impl EngineRuntime {
                         self.p2_perschar_hash = char_hash;
                         self.p2_ped_model_key = self.natives.get_entity_model(ped);
                         self.p2_last_weapon = 0;
+                        self.p2_last_moving = false;
+                        self.p2_last_task_target = None;
                         let pos = self
                             .natives
                             .get_entity_coords(ped)
@@ -1664,6 +2172,8 @@ impl EngineRuntime {
                         let new_ped = self.natives.get_perschar_ped_index(pc);
                         if self.natives.does_entity_exist(new_ped) && new_ped != local_me {
                             self.natives.harden_puppet_ped(new_ped);
+                            self.natives.freeze_entity_position(new_ped, false);
+                            self.natives.set_entity_collision(new_ped, true);
                             self.natives.give_basic_weapon_loadout(new_ped);
                             if let Some(rp) = remote_player {
                                 if is_valid_world_pos(rp.pos) {
@@ -1677,6 +2187,8 @@ impl EngineRuntime {
                             self.p2_ped = new_ped;
                             self.p2_is_perschar = true;
                             self.p2_perschar_hash = char_hash;
+                            self.p2_last_moving = false;
+                            self.p2_last_task_target = None;
                             let pos = self.natives.get_entity_coords(new_ped).unwrap_or_default();
                             attach_blip(
                                 &self.natives,
@@ -1715,6 +2227,8 @@ impl EngineRuntime {
                 self.p2_is_perschar = false;
                 self.p2_perschar_hash = 0;
                 self.p2_last_weapon = 0;
+                self.p2_last_moving = false;
+                self.p2_last_task_target = None;
                 let pos = self
                     .natives
                     .get_entity_coords(ped)
@@ -1782,39 +2296,73 @@ impl EngineRuntime {
             }
         }
 
-        // --- B. Player 2 Personal Vehicle spawning ---
+        // --- B. Player 2's vehicle ---
+        // If they are sitting in one of OUR cars (they see it as a copy), use our real car
+        // instead of spawning a second copy of it next to the first.
+        let in_my_car: Option<Entity> = remote_vehicle
+            .filter(|rv| rv.occupied)
+            .and_then(|rv| rules::receiver_owned_vehicle_id(rv.net_id))
+            .and_then(|id| self.my_vehicle_by_id(id));
+
         let veh_alive = self.p2_veh.is_valid() && self.natives.does_entity_exist(self.p2_veh);
         if !veh_alive {
             self.p2_veh = Entity::NONE;
             self.p2_veh_model_key = 0;
+            self.p2_veh_remote_id = 0;
             self.natives.remove_blip(&mut self.p2_veh_blip);
         }
 
-        if let Some(rv) = remote_vehicle {
-            if rv.model_key != 0 && is_valid_world_pos(rv.pos) {
-                let model_changed = veh_alive && self.p2_veh_model_key != rv.model_key;
-                if (!veh_alive || model_changed)
-                    && !self.p2_veh_spawner.is_busy()
-                    && self.p2_veh_spawn_cooldown == 0
-                {
-                    if model_changed {
-                        self.natives.remove_blip(&mut self.p2_veh_blip);
-                        self.natives.delete_vehicle(self.p2_veh);
-                        self.p2_veh = Entity::NONE;
+        if in_my_car.is_none() {
+            if let Some(rv) = remote_vehicle {
+                if rv.model_key != 0 && is_valid_world_pos(rv.pos) {
+                    // Their id for this car. 0 when it names one of ours that no longer
+                    // exists (then the copy below stands in for it).
+                    let rid = if rules::receiver_owned_vehicle_id(rv.net_id).is_some() {
+                        0
+                    } else {
+                        rv.net_id
+                    };
+                    let model_changed = veh_alive && self.p2_veh_model_key != rv.model_key;
+                    // A different car of the same model. Older mods send id 1 for every car,
+                    // so only ids we can tell apart count.
+                    let car_changed = veh_alive
+                        && rid >= VEH_ID_FIRST
+                        && self.p2_veh_remote_id >= VEH_ID_FIRST
+                        && rid != self.p2_veh_remote_id;
+                    if (!veh_alive || model_changed || car_changed)
+                        && !self.p2_veh_spawner.is_busy()
+                        && self.p2_veh_spawn_cooldown == 0
+                    {
+                        if veh_alive {
+                            self.natives.remove_blip(&mut self.p2_veh_blip);
+                            if self.natives.is_ped_in_any_vehicle(local_me)
+                                && self.natives.get_vehicle_ped_is_using(local_me) == self.p2_veh
+                            {
+                                // We are sitting in their old car: leave it to us, don't delete it.
+                                events.push("Player 2 changed cars - keeping the old one you are in".to_string());
+                            } else {
+                                self.natives.delete_vehicle(self.p2_veh);
+                            }
+                            self.p2_veh = Entity::NONE;
+                            self.p2_veh_model_key = 0;
+                            self.p2_veh_remote_id = 0;
+                        }
+                        self.p2_veh_pending_id = rid;
+                        self.p2_veh_pending_model = rv.model_key;
+                        let fallback = model_key(DEFAULT_P2_VEHICLE_MODEL);
+                        self.p2_veh_spawner.start(
+                            &self.natives,
+                            SpawnKind::Vehicle,
+                            rv.model_key,
+                            fallback,
+                            Vec3::from_arr(rv.pos),
+                            rv.heading,
+                        );
+                        events.push(format!(
+                            "Spawning Player 2 vehicle (model=0x{:016X}, id={})...",
+                            rv.model_key, rid
+                        ));
                     }
-                    let fallback = model_key(DEFAULT_P2_VEHICLE_MODEL);
-                    self.p2_veh_spawner.start(
-                        &self.natives,
-                        SpawnKind::Vehicle,
-                        rv.model_key,
-                        fallback,
-                        Vec3::from_arr(rv.pos),
-                        rv.heading,
-                    );
-                    events.push(format!(
-                        "Spawning Player 2 vehicle (model=0x{:016X})...",
-                        rv.model_key
-                    ));
                 }
             }
         }
@@ -1827,7 +2375,10 @@ impl EngineRuntime {
             SpawnOutcome::Ready(veh, actual_key) => {
                 self.natives.setup_vehicle(veh);
                 self.p2_veh = veh;
-                self.p2_veh_model_key = actual_key;
+                self.p2_veh_remote_id = self.p2_veh_pending_id;
+                // The model we ASKED for: if it could not load and the spawner fell back to
+                // another one, comparing that fallback would respawn the car forever.
+                self.p2_veh_model_key = self.p2_veh_pending_model;
                 let vpos = self
                     .natives
                     .get_entity_coords(veh)
@@ -1848,6 +2399,7 @@ impl EngineRuntime {
                 ));
             }
             SpawnOutcome::Failed(e) => {
+                self.p2_veh_model_key = 0;
                 self.p2_veh_spawn_cooldown = 180;
                 events.push(format!("Player 2 vehicle spawn failed (will retry): {}", e));
             }
@@ -1862,78 +2414,45 @@ impl EngineRuntime {
             .unwrap_or(false)
             || remote_vehicle.map(|v| v.occupied).unwrap_or(false);
 
-        if veh_ok {
-            if let Some(rv) = remote_vehicle {
-                if is_valid_world_pos(rv.pos) {
-                    let local_driving_p2_car =
-                        self.natives.get_ped_in_vehicle_seat(self.p2_veh, -1) == local_me;
-                    if rv.occupied && !local_driving_p2_car {
-                        let cur = self
-                            .natives
-                            .get_entity_coords(self.p2_veh)
-                            .map(|v| v.to_arr())
-                            .unwrap_or(rv.pos);
-                        let dist = dist3(cur, rv.pos);
-                        if dist > 10.0 {
-                            self.natives
-                                .set_entity_coords_no_offset(self.p2_veh, Vec3::from_arr(rv.pos));
-                            self.natives.set_entity_heading(self.p2_veh, rv.heading);
-                            self.natives
-                                .set_entity_velocity(self.p2_veh, Vec3::from_arr(rv.vel));
-                        } else if rv.speed < 0.25 && dist < 0.8 {
-                            self.natives
-                                .set_entity_velocity(self.p2_veh, Vec3::from_arr([0.0, 0.0, 0.0]));
-                            let cur_h = self.natives.get_entity_heading(self.p2_veh);
-                            self.natives
-                                .set_entity_heading(self.p2_veh, lerp_angle_rad(cur_h, rv.heading, 0.35));
-                        } else {
-                            let corr = [
-                                (rv.pos[0] - cur[0]) * 3.5,
-                                (rv.pos[1] - cur[1]) * 3.5,
-                                (rv.pos[2] - cur[2]).clamp(-2.5, 2.5) * 1.8,
-                            ];
-                            let v_cmd = [
-                                rv.vel[0] + corr[0],
-                                rv.vel[1] + corr[1],
-                                rv.vel[2] + corr[2],
-                            ];
-                            self.natives
-                                .set_entity_velocity(self.p2_veh, Vec3::from_arr(v_cmd));
-                            let cur_h = self.natives.get_entity_heading(self.p2_veh);
-                            self.natives
-                                .set_entity_heading(self.p2_veh, lerp_angle_rad(cur_h, rv.heading, 0.42));
-                            self.natives.set_vehicle_steer_bias(self.p2_veh, rv.steer);
-                        }
-                    } else if !rv.occupied && !local_driving_p2_car {
-                        let cur = self
-                            .natives
-                            .get_entity_coords(self.p2_veh)
-                            .map(|v| v.to_arr())
-                            .unwrap_or(rv.pos);
-                        if dist3(cur, rv.pos) > 12.0 {
-                            self.natives
-                                .set_entity_coords_no_offset(self.p2_veh, Vec3::from_arr(rv.pos));
-                            self.natives.set_entity_heading(self.p2_veh, rv.heading);
+        if let Some(rv) = remote_vehicle {
+            if is_valid_world_pos(rv.pos) {
+                match in_my_car {
+                    Some(car) => {
+                        // They drive our car and we are not its driver: move it along their path.
+                        if rv.seat_index == -1
+                            && self.natives.get_ped_in_vehicle_seat(car, -1) != local_me
+                        {
+                            self.drive_toward(car, rv);
                         }
                     }
-
-                    if self.p2_veh_blip != 0 && self.natives.does_blip_exist(self.p2_veh_blip) {
-                        if let Some(c) = self.natives.get_entity_coords(self.p2_veh) {
-                            self.natives.blip_set_coords(self.p2_veh_blip, c);
+                    None if veh_ok => {
+                        // Our copy of their car. If we drive it ourselves, our game moves it.
+                        if self.natives.get_ped_in_vehicle_seat(self.p2_veh, -1) != local_me {
+                            self.drive_toward(self.p2_veh, rv);
+                        }
+                        if self.p2_veh_blip != 0 && self.natives.does_blip_exist(self.p2_veh_blip) {
+                            if let Some(c) = self.natives.get_entity_coords(self.p2_veh) {
+                                self.natives.blip_set_coords(self.p2_veh_blip, c);
+                            }
                         }
                     }
+                    None => {}
                 }
             }
         }
 
         if p2_ok {
             if let Some(rp) = remote_player {
-                if p2_in_veh && veh_ok {
+                self.p2_moves += 1;
+                let seat_car = in_my_car.or(if veh_ok { Some(self.p2_veh) } else { None });
+                if let (true, Some(car)) = (p2_in_veh, seat_car) {
                     self.p2_last_task_target = None;
-                    let seat = remote_vehicle.map(|v| v.seat_index as i32).unwrap_or(-1);
-                    if self.natives.get_ped_in_vehicle_seat(self.p2_veh, seat) != self.p2_ped {
-                        self.natives
-                            .set_ped_into_vehicle(self.p2_ped, self.p2_veh, seat);
+                    self.p2_last_moving = false;
+                    let wanted = remote_vehicle.map(|v| v.seat_index as i32).unwrap_or(-1);
+                    if let Some(seat) = self.pick_seat(car, wanted) {
+                        if self.natives.get_ped_in_vehicle_seat(car, seat) != self.p2_ped {
+                            self.natives.set_ped_into_vehicle(self.p2_ped, car, seat);
+                        }
                     }
                 } else if is_valid_world_pos(rp.pos) {
                     if self.natives.is_ped_in_any_vehicle(self.p2_ped) {
@@ -2067,33 +2586,39 @@ impl EngineRuntime {
         self.p2_ped_spawner.cancel(self.base, &self.natives);
         self.p2_veh_spawner.cancel(self.base, &self.natives);
         self.p2_perschar_job = None;
-        self.p2_last_applied_outfit = None;
+        self.p2_ident.reset();
+        self.p2_perschar_unavail = None;
+        self.p2_same_char_notified = false;
         let mut removed = false;
-        if self.p2_ped_blip != 0 {
-            self.natives.remove_blip(&mut self.p2_ped_blip);
+        if self.p2_ped.is_valid() {
+            removed |= !self.p2_is_perschar && self.natives.does_entity_exist(self.p2_ped);
+            self.release_p2_ped();
+        } else {
+            self.p2_last_applied_outfit = None;
+            if self.p2_ped_blip != 0 {
+                self.natives.remove_blip(&mut self.p2_ped_blip);
+            }
         }
         if self.p2_veh_blip != 0 {
             self.natives.remove_blip(&mut self.p2_veh_blip);
         }
-        if self.p2_ped.is_valid() {
-            // Never delete a persistent story protagonist; only delete async-spawned NPC peds
-            if !self.p2_is_perschar && self.natives.does_entity_exist(self.p2_ped) {
-                self.natives.delete_ped(self.p2_ped);
-                removed = true;
-            }
-            self.p2_ped = Entity::NONE;
-            self.p2_is_perschar = false;
-            self.p2_perschar_hash = 0;
-            self.p2_ped_model_key = 0;
-        }
         if self.p2_veh.is_valid() {
             if self.natives.does_entity_exist(self.p2_veh) {
-                self.natives.delete_vehicle(self.p2_veh);
-                removed = true;
+                let me = self.natives.player_ped_id();
+                let inside = me.is_valid()
+                    && self.natives.is_ped_in_any_vehicle(me)
+                    && self.natives.get_vehicle_ped_is_using(me) == self.p2_veh;
+                if !inside {
+                    // (If we are sitting in it, leave the car to us.)
+                    self.natives.delete_vehicle(self.p2_veh);
+                    removed = true;
+                }
             }
             self.p2_veh = Entity::NONE;
             self.p2_veh_model_key = 0;
         }
+        self.p2_veh_remote_id = 0;
+        self.p2_veh_pending_id = 0;
         if removed {
             events.push("Peer disconnected — cleaned up Player 2 entities & blips.".to_string());
         }

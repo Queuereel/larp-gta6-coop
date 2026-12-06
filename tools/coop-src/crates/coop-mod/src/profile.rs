@@ -289,6 +289,11 @@ impl HostPeerStore {
         }
     }
 
+    /// A store in another folder (the joiner keeps its own backup of what the host saved).
+    pub fn in_dir(dir: PathBuf) -> Self {
+        Self { peers_dir: dir }
+    }
+
     pub fn peer_file(&self, peer_name: &str) -> PathBuf {
         self.peers_dir
             .join(format!("{}.ini", sanitize_name(peer_name)))
@@ -376,6 +381,16 @@ impl HostPeerStore {
                         r.last_heading = h;
                     }
                 }
+                "weapon_hash" => {
+                    if let Some(n) = parse_u64_hex_or_dec(val) {
+                        r.weapon_hash = n as u32;
+                    }
+                }
+                "last_vehicle_key" => {
+                    if let Some(n) = parse_u64_hex_or_dec(val) {
+                        r.last_vehicle_key = n;
+                    }
+                }
                 _ => {}
             }
         }
@@ -415,6 +430,8 @@ impl HostPeerStore {
              personal_vehicle_name = {}\r\n\
              weapon_loadout_idx = {}\r\n\
              storage_summary = {}\r\n\
+             weapon_hash = 0x{:08X}\r\n\
+             last_vehicle_key = 0x{:016X}\r\n\
              {}",
             peer_name,
             data.wallet_cash,
@@ -428,6 +445,8 @@ impl HostPeerStore {
             data.personal_vehicle_name,
             data.weapon_loadout_idx,
             data.storage_summary,
+            data.weapon_hash,
+            data.last_vehicle_key,
             pos_line
         );
         fs::write(&path, body)
@@ -453,5 +472,65 @@ fn parse_u64_hex_or_dec(val: &str) -> Option<u64> {
         u64::from_str_radix(hex, 16).ok()
     } else {
         val.parse::<u64>().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use coop_proto::hash::CHAR_LUCIA;
+
+    #[test]
+    fn peer_save_file_keeps_every_field() {
+        let dir = std::env::temp_dir().join(format!(
+            "coop-peer-store-test-{}",
+            std::process::id()
+        ));
+        let store = HostPeerStore::in_dir(dir.clone());
+        let data = PeerSaveRestore {
+            wallet_cash: 1234,
+            bank_cash: 56_789,
+            stash_cash: 42,
+            char_hash: CHAR_LUCIA,
+            model_key: 0x0123_4567_89AB_CDEF,
+            outfit_hash: 0xDEAD_BEEF,
+            worn_items: vec![0x1A6C_4856, 0x3FC7_A60F],
+            personal_vehicle_key: 0x1111_2222_3333_4444,
+            personal_vehicle_name: "comet7".to_string(),
+            weapon_loadout_idx: 2,
+            storage_summary: "Heavy Weapons".to_string(),
+            has_last_pos: true,
+            last_pos: [-2134.5, -5544.0, 5.25],
+            last_heading: 1.25,
+            weapon_hash: 0x1B06_D571,
+            last_vehicle_key: 0x5555_6666_7777_8888,
+        };
+        store.save("Show id!", &data).expect("save");
+        let back = store.load("Show id!").expect("load");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(back, data);
+    }
+
+    #[test]
+    fn old_peer_save_file_still_loads() {
+        let dir = std::env::temp_dir().join(format!(
+            "coop-peer-store-old-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Written by the previous mod version: no weapon_hash / last_vehicle_key lines.
+        std::fs::write(
+            dir.join("Buddy.ini"),
+            "[peer_save]\r\nwallet_cash = 10\r\nbank_cash = 20\r\nchar_hash = 0x072B3FF4\r\n",
+        )
+        .unwrap();
+        let store = HostPeerStore::in_dir(dir.clone());
+        let r = store.load("Buddy").expect("load");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(r.wallet_cash, 10);
+        assert_eq!(r.bank_cash, 20);
+        assert_eq!(r.weapon_hash, 0);
+        assert_eq!(r.last_vehicle_key, 0);
+        assert!(!r.has_last_pos);
     }
 }

@@ -12,7 +12,7 @@ const MENU_H: i32 = 590;
 const HUD_W: i32 = 410;
 const HUD_H: i32 = 34;
 /// Height of the network debug panel drawn under the HUD badge.
-const DEBUG_H: i32 = 176;
+const DEBUG_H: i32 = 197;
 /// Ping samples kept for the sparkline (one per second).
 const PING_HISTORY: usize = 60;
 const MAX_VISIBLE_ROWS: usize = 10;
@@ -249,6 +249,10 @@ pub struct NetDebug {
     pub ms_since_rx: Option<u64>,
     pub p2_distance_m: Option<f32>,
     pub game_fps: f32,
+    /// Game frames per second in which Player 2's puppet was moved to the received position.
+    pub p2_moves_per_sec: f32,
+    /// Times Player 2's puppet was deleted and rebuilt this session (should stay low).
+    pub p2_rebuilds: u64,
     pub ping_history: std::collections::VecDeque<f32>,
 }
 
@@ -1193,7 +1197,7 @@ unsafe fn paint_debug_panel(hdc: *mut c_void, y_off: i32) {
     // Two columns of label/value pairs.
     let dash = "---".to_string();
     let rtt = snap.rtt_ms.unwrap_or(0.0);
-    let cells: [(&str, String, u32); 8] = [
+    let cells: [(&str, String, u32); 10] = [
         (
             "Ping",
             if live { fmt_opt_ms(snap.rtt_ms) } else { dash.clone() },
@@ -1251,6 +1255,30 @@ unsafe fn paint_debug_panel(hdc: *mut c_void, y_off: i32) {
                 .unwrap_or_else(|| dash.clone()),
             rgb(236, 240, 248),
         ),
+        (
+            // How often Player 2's puppet is actually moved; should track the game fps.
+            "P2 moves",
+            if live { format!("{:.0}/s", n.p2_moves_per_sec) } else { dash.clone() },
+            if !live {
+                rgb(120, 130, 150)
+            } else if n.p2_moves_per_sec >= 10.0 {
+                rgb(120, 220, 140)
+            } else {
+                rgb(240, 110, 100)
+            },
+        ),
+        (
+            // Puppet delete/respawns this session: a climbing number means churn.
+            "Rebuilds",
+            if live { n.p2_rebuilds.to_string() } else { dash.clone() },
+            if !live {
+                rgb(120, 130, 150)
+            } else if n.p2_rebuilds <= 3 {
+                rgb(236, 240, 248)
+            } else {
+                rgb(240, 190, 90)
+            },
+        ),
     ];
     let col_w = (w - 20) / 2;
     for (i, (lbl, val, col)) in cells.iter().enumerate() {
@@ -1275,7 +1303,7 @@ unsafe fn paint_debug_panel(hdc: *mut c_void, y_off: i32) {
     // Ping sparkline (last 60 s).
     let gx0 = 14;
     let gx1 = w - 14;
-    let gy0 = 116;
+    let gy0 = 137;
     let gy1 = h - 10;
     fill(mem_dc, gx0, gy0, gx1, gy1, rgb(20, 24, 35));
     if !n.ping_history.is_empty() {
@@ -2102,6 +2130,8 @@ mod preview {
             ms_since_rx: Some(14),
             p2_distance_m: Some(12.4),
             game_fps: 58.0,
+            p2_moves_per_sec: 57.0,
+            p2_rebuilds: 1,
             ping_history: Default::default(),
         };
         for i in 0..60 {

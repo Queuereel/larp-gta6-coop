@@ -122,6 +122,11 @@ pub struct PeerSaveRestore {
     pub has_last_pos: bool,
     pub last_pos: [f32; 3],
     pub last_heading: f32,
+    /// Weapon in hand when last seen (0 = unknown). Sent after the original fields, so
+    /// older mods simply ignore it.
+    pub weapon_hash: u32,
+    /// Model of the last vehicle the player was in (0 = none / unknown). Same compatibility.
+    pub last_vehicle_key: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -352,6 +357,9 @@ impl Packet {
                 buf.push(u8::from(r.has_last_pos));
                 write_f32_array(&mut buf, &r.last_pos);
                 buf.extend_from_slice(&r.last_heading.to_le_bytes());
+                // Optional tail (added later): older decoders stop reading before it.
+                buf.extend_from_slice(&r.weapon_hash.to_le_bytes());
+                buf.extend_from_slice(&r.last_vehicle_key.to_le_bytes());
             }
             Packet::NameUpdate { player_name } => {
                 buf.push(14);
@@ -498,22 +506,32 @@ impl Packet {
                 outfit_hash: r.read_u32()?,
                 worn_items: r.read_u32_vec()?,
             })),
-            13 => Ok(Packet::PeerSaveRestore(PeerSaveRestore {
-                wallet_cash: r.read_i64()?,
-                bank_cash: r.read_i64()?,
-                stash_cash: r.read_i64()?,
-                char_hash: r.read_u32()?,
-                model_key: r.read_u64()?,
-                outfit_hash: r.read_u32()?,
-                worn_items: r.read_u32_vec()?,
-                personal_vehicle_key: r.read_u64()?,
-                personal_vehicle_name: r.read_str()?,
-                weapon_loadout_idx: r.read_u8()?,
-                storage_summary: r.read_str()?,
-                has_last_pos: r.read_u8()? != 0,
-                last_pos: r.read_f32x3()?,
-                last_heading: r.read_f32()?,
-            })),
+            13 => {
+                let mut restore = PeerSaveRestore {
+                    wallet_cash: r.read_i64()?,
+                    bank_cash: r.read_i64()?,
+                    stash_cash: r.read_i64()?,
+                    char_hash: r.read_u32()?,
+                    model_key: r.read_u64()?,
+                    outfit_hash: r.read_u32()?,
+                    worn_items: r.read_u32_vec()?,
+                    personal_vehicle_key: r.read_u64()?,
+                    personal_vehicle_name: r.read_str()?,
+                    weapon_loadout_idx: r.read_u8()?,
+                    storage_summary: r.read_str()?,
+                    has_last_pos: r.read_u8()? != 0,
+                    last_pos: r.read_f32x3()?,
+                    last_heading: r.read_f32()?,
+                    weapon_hash: 0,
+                    last_vehicle_key: 0,
+                };
+                // Optional tail: missing when the host runs an older mod.
+                if r.remaining() >= 12 {
+                    restore.weapon_hash = r.read_u32()?;
+                    restore.last_vehicle_key = r.read_u64()?;
+                }
+                Ok(Packet::PeerSaveRestore(restore))
+            }
             14 => Ok(Packet::NameUpdate {
                 player_name: r.read_str()?,
             }),
@@ -583,6 +601,10 @@ struct Reader<'a> {
 impl<'a> Reader<'a> {
     fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
@@ -680,6 +702,8 @@ mod tests {
                 has_last_pos: true,
                 last_pos: [-2134.5, -5544.0, 5.3],
                 last_heading: 1.25,
+                weapon_hash: 0x1B06_D571,
+                last_vehicle_key: model_key("comet7"),
             }),
             Packet::NameUpdate {
                 player_name: "ViceBoss".to_string(),
@@ -717,6 +741,38 @@ mod tests {
         let bytes = chunk.encode();
         assert!(bytes.len() <= 1100, "chunk datagram {} bytes", bytes.len());
         assert_eq!(Packet::decode(&bytes).unwrap(), chunk);
+    }
+
+    #[test]
+    fn peer_save_restore_tail_is_optional_both_ways() {
+        let full = PeerSaveRestore {
+            wallet_cash: 10,
+            bank_cash: 20,
+            char_hash: CHAR_LUCIA,
+            personal_vehicle_name: "comet7".to_string(),
+            has_last_pos: true,
+            last_pos: [1.0, 2.0, 3.0],
+            weapon_hash: 0xAABB_CCDD,
+            last_vehicle_key: 0x1122_3344_5566_7788,
+            ..Default::default()
+        };
+        let bytes = Packet::PeerSaveRestore(full.clone()).encode();
+
+        // An older host sends the packet without the 12-byte tail: still decodes, tail = 0.
+        let old = &bytes[..bytes.len() - 12];
+        match Packet::decode(old).expect("old-format restore must decode") {
+            Packet::PeerSaveRestore(r) => {
+                assert_eq!(r.weapon_hash, 0);
+                assert_eq!(r.last_vehicle_key, 0);
+                assert_eq!(r.wallet_cash, 10);
+                assert_eq!(r.last_pos, [1.0, 2.0, 3.0]);
+            }
+            other => panic!("wrong packet {:?}", other),
+        }
+
+        // The new format round-trips, and the original fields sit at the same offsets,
+        // so an older decoder reading only those gets the same values.
+        assert_eq!(Packet::decode(&bytes).unwrap(), Packet::PeerSaveRestore(full));
     }
 
     #[test]

@@ -193,6 +193,65 @@ pub fn scan_wardrobe(natives: &NativeTable, ped: Entity) -> (i32, Vec<WardrobeEn
     (inv, entries)
 }
 
+/// Explains where reading a ped's wardrobe stops, for the log when clothes sync finds nothing
+/// (it only reads; nothing is changed).
+pub fn diagnose(natives: &NativeTable, ped: Entity) -> String {
+    if !ped.is_valid() {
+        return "no ped".to_string();
+    }
+    let inv = natives
+        .call(id::INVENTORY_GET_INVENTORY_ID_FROM_PED, &[ped.a, ped.b])
+        .map(|r| r[0] as i32);
+    let inv = match inv {
+        None => return "inventory native missing from this game build".to_string(),
+        Some(i) if i <= 0 => return format!("ped has no inventory (id={})", i),
+        Some(i) => i,
+    };
+    let zero_guid = GuidBuf::default();
+    let mut char_guid = GuidBuf::default();
+    let ok_char = natives
+        .call(
+            id::INVENTORY_GET_GUID_FROM_ITEMID,
+            &[
+                inv as u32 as u64,
+                &zero_guid as *const GuidBuf as usize as u64,
+                K_CHARACTER_ITEM as u64,
+                0,
+                &mut char_guid as *mut GuidBuf as usize as u64,
+            ],
+        )
+        .map(|r| (r[0] & 0xFF) != 0)
+        .unwrap_or(false);
+    if !ok_char {
+        return format!("inventory {} has no character item", inv);
+    }
+    let mut ward_guid = GuidBuf::default();
+    let ok_ward = natives
+        .call(
+            id::INVENTORY_GET_GUID_FROM_ITEMID,
+            &[
+                inv as u32 as u64,
+                &char_guid as *const GuidBuf as usize as u64,
+                K_WARDROBE_ITEM as u64,
+                K_WARDROBE_SLOT as u64,
+                &mut ward_guid as *mut GuidBuf as usize as u64,
+            ],
+        )
+        .map(|r| (r[0] & 0xFF) != 0)
+        .unwrap_or(false);
+    if !ok_ward {
+        return format!("inventory {} has no wardrobe under the character item", inv);
+    }
+    let (_, entries) = scan_wardrobe(natives, ped);
+    let worn = entries.iter().filter(|e| e.worn).count();
+    format!(
+        "inventory {} wardrobe ok: {} items, {} marked worn",
+        inv,
+        entries.len(),
+        worn
+    )
+}
+
 pub fn equip_guid(natives: &NativeTable, inv: i32, guid: [u64; 2], on: bool) -> bool {
     if inv <= 0 {
         return false;

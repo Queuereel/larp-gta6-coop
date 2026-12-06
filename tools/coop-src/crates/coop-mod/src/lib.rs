@@ -102,7 +102,21 @@ struct PeerConnection {
     host_save: PeerSaveRestore,
     host_save_dirty: bool,
     last_host_save_flush: Instant,
+    /// Host: position last written to the peer's save file (to save again after big moves).
+    host_save_flushed_pos: [f32; 3],
+    /// Joiner: when this connection was made, and whether the host sent our saved data.
+    connected_at: Instant,
+    restore_received: bool,
+    /// Joiner: we already decided what to do when no saved data arrived.
+    restore_fallback_done: bool,
 }
+
+/// Joiner: how long to wait for the host's saved data before using our local backup.
+const RESTORE_FALLBACK_SECS: u64 = 8;
+/// Joiner: how often our own state is written to the local backup of the host save.
+const JOINER_BACKUP_SECS: u64 = 10;
+/// Host: save the joiner's file again once they moved this far (metres) since the last write.
+const HOST_SAVE_MOVE_M: f32 = 25.0;
 
 struct ActiveTransport {
     sock: UdpSocket,
@@ -358,6 +372,10 @@ fn run_worker() {
         .unwrap_or(started);
     let mut last_status_log = started;
     let mut last_ui_sync = started;
+    let mut last_world_sync = started;
+    let mut last_joiner_backup = started;
+    // Joiner's own copy of what the host saves for it: data-<slot>\host-backups\<host>.ini
+    let joiner_backup = HostPeerStore::in_dir(data_dir.join("host-backups"));
     let mut last_ipc_poll = started;
     let mut last_status_write = started
         .checked_sub(Duration::from_secs(1))
@@ -373,7 +391,7 @@ fn run_worker() {
     // Network debug panel bookkeeping (per-second rates).
     let mut net_dbg = overlay::NetDebug::default();
     let mut dbg_last_sec = started;
-    let mut dbg_prev_counts: (u64, u64, u64, u64) = (0, 0, 0, 0); // interp, extrap, rx, frames
+    let mut dbg_prev_counts: (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0); // interp, extrap, rx, frames, p2 moves
     let mut recv_buf = [0u8; 4096];
 
     while !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
@@ -737,8 +755,19 @@ fn run_worker() {
             let want_outfit_hb =
                 peer.is_some() && now.duration_since(last_outfit_heartbeat) >= Duration::from_secs(3);
 
-            let (fresh_frames, idle_p_pkt, local_clock, local_profile, outfit_to_send) =
-                if let Ok(mut sh) = SHARED.lock() {
+            let want_backup = cfg.role == Role::Join
+                && peer.is_some()
+                && now.duration_since(last_joiner_backup) >= Duration::from_secs(JOINER_BACKUP_SECS);
+            let (
+                fresh_frames,
+                idle_p_pkt,
+                local_clock,
+                local_profile,
+                outfit_to_send,
+                restore_settled,
+                game_live,
+                mut own_backup_snapshot,
+            ) = if let Ok(mut sh) = SHARED.lock() {
                     sh.peer_connected = peer.is_some();
                     sh.peer_name = peer.as_ref().map(|p| p.name.clone()).unwrap_or_default();
                     sh.remote_player = sampled_remote;
@@ -760,7 +789,21 @@ fn run_worker() {
                     } else {
                         None
                     };
-                    (frames, idle, sh.local_clock, sh.local_profile.clone(), outfit)
+                    let backup = if want_backup && sh.has_live_player && sh.restore_settled {
+                        Some(own_save_snapshot(&sh))
+                    } else {
+                        None
+                    };
+                    (
+                        frames,
+                        idle,
+                        sh.local_clock,
+                        sh.local_profile.clone(),
+                        outfit,
+                        sh.restore_settled,
+                        sh.has_live_player,
+                        backup,
+                    )
                 } else {
                     continue;
                 };
@@ -826,29 +869,43 @@ fn run_worker() {
                 if sent_state {
                     last_state_send = now;
                 }
+                // A joiner's live cash/clothes only become its own once the host's saved data
+                // is applied (until then the game shows the host's story save). Sending them
+                // earlier made the host save ITS OWN money and outfit as the joiner's.
+                let profile_ok = cfg.role == Role::Host || restore_settled;
                 if let Some(o) = outfit_to_send {
                     last_outfit_heartbeat = now;
-                    if tr.sock.send_to(&Packet::OutfitSync(o).encode(), p.addr).is_ok() {
+                    if profile_ok && tr.sock.send_to(&Packet::OutfitSync(o).encode(), p.addr).is_ok() {
                         p.tx_packets += 1;
                     }
                 }
                 if now.duration_since(last_profile_sync) >= Duration::from_secs(2) {
                     last_profile_sync = now;
-                    if tr
-                        .sock
-                        .send_to(&Packet::ProfileSync(local_profile).encode(), p.addr)
-                        .is_ok()
+                    if profile_ok
+                        && tr
+                            .sock
+                            .send_to(&Packet::ProfileSync(local_profile).encode(), p.addr)
+                            .is_ok()
                     {
                         p.tx_packets += 1;
                     }
-                    if cfg.role == Role::Host {
-                        let ws = WorldState {
-                            hour: local_clock.0,
-                            minute: local_clock.1,
-                            second: local_clock.2,
-                            weather_hash: 0,
-                        };
-                        let _ = tr.sock.send_to(&Packet::WorldState(ws).encode(), p.addr);
+                }
+                // Host is the authority for the world clock: once a second, so the joiner's
+                // correction is never more than a second behind.
+                if cfg.role == Role::Host
+                    && game_live
+                    && now.duration_since(last_world_sync) >= Duration::from_secs(1)
+                {
+                    last_world_sync = now;
+                    let ws = WorldState {
+                        hour: local_clock.0,
+                        minute: local_clock.1,
+                        second: local_clock.2,
+                        // No verified weather native for this game build yet (0 = not sent).
+                        weather_hash: 0,
+                    };
+                    if tr.sock.send_to(&Packet::WorldState(ws).encode(), p.addr).is_ok() {
+                        p.tx_packets += 1;
                     }
                 }
 
@@ -860,6 +917,58 @@ fn run_worker() {
                     if peer_store.save(&p.name, &p.host_save).is_ok() {
                         p.host_save_dirty = false;
                         p.last_host_save_flush = now;
+                        p.host_save_flushed_pos = p.host_save.last_pos;
+                    }
+                }
+
+                // Joiner: if the host sent no saved data for us, use our own backup of it
+                // (or, with no backup either, accept that this is our first session).
+                if cfg.role == Role::Join
+                    && !p.restore_received
+                    && !p.restore_fallback_done
+                    && !restore_settled
+                    && now.duration_since(p.connected_at) >= Duration::from_secs(RESTORE_FALLBACK_SECS)
+                {
+                    p.restore_fallback_done = true;
+                    match joiner_backup.load(&p.name) {
+                        Some(b) => {
+                            log.info(&format!(
+                                "No saved data from host '{}' after {} s - using local backup {} (wallet=${} bank=${})",
+                                p.name,
+                                RESTORE_FALLBACK_SECS,
+                                joiner_backup.peer_file(&p.name).display(),
+                                b.wallet_cash,
+                                b.bank_cash
+                            ));
+                            if let Ok(mut sh) = SHARED.lock() {
+                                sh.pending_peer_restore = Some(b);
+                                sh.pending_restore_is_backup = true;
+                            }
+                        }
+                        None => {
+                            log.info(&format!(
+                                "No saved data from host '{}' and no local backup - starting fresh",
+                                p.name
+                            ));
+                            if let Ok(mut sh) = SHARED.lock() {
+                                sh.restore_settled = true;
+                            }
+                        }
+                    }
+                }
+
+                // Joiner: keep a local copy of what the host saves for us, in case the host
+                // loses its file.
+                if cfg.role == Role::Join
+                    && restore_settled
+                    && game_live
+                    && now.duration_since(last_joiner_backup) >= Duration::from_secs(JOINER_BACKUP_SECS)
+                {
+                    last_joiner_backup = now;
+                    if let Some(snap) = own_backup_snapshot.take() {
+                        if let Err(e) = joiner_backup.save(&p.name, &snap) {
+                            log.warn(&format!("Could not write local save backup: {}", e));
+                        }
                     }
                 }
             }
@@ -916,6 +1025,7 @@ fn run_worker() {
                 net_dbg.ms_since_rx = peer
                     .as_ref()
                     .map(|p| now.duration_since(p.last_rx).as_millis() as u64);
+                net_dbg.p2_rebuilds = sh.p2_rebuilds;
                 net_dbg.p2_distance_m = match (&sh.remote_player, sh.has_live_player) {
                     (Some(rp), true) => {
                         let d = [
@@ -935,6 +1045,7 @@ fn run_worker() {
                         st.extrapolated,
                         net_dbg.rx_packets,
                         sh.frames_run,
+                        sh.p2_moves,
                     );
                     let d_int = counts.0.saturating_sub(dbg_prev_counts.0);
                     let d_ext = counts.1.saturating_sub(dbg_prev_counts.1);
@@ -945,6 +1056,8 @@ fn run_worker() {
                     };
                     net_dbg.rx_per_sec = counts.2.saturating_sub(dbg_prev_counts.2) as f32 / sec;
                     net_dbg.game_fps = counts.3.saturating_sub(dbg_prev_counts.3) as f32 / sec;
+                    net_dbg.p2_moves_per_sec =
+                        counts.4.saturating_sub(dbg_prev_counts.4) as f32 / sec;
                     dbg_prev_counts = counts;
                     match peer.as_ref().and_then(|p| p.rtt_ms) {
                         Some(r) => {
@@ -1276,9 +1389,13 @@ fn handle_packet(
                     last_outfit: None,
                     last_char_hash: host_save.char_hash,
                     seen_transfer_ids: HashSet::new(),
+                    host_save_flushed_pos: host_save.last_pos,
                     host_save,
                     host_save_dirty: false,
                     last_host_save_flush: Instant::now(),
+                    connected_at: Instant::now(),
+                    restore_received: false,
+                    restore_fallback_done: false,
                 });
             } else if let Some(ref mut p) = peer {
                 p.last_rx = Instant::now();
@@ -1326,6 +1443,10 @@ fn handle_packet(
                     host_save: PeerSaveRestore::default(),
                     host_save_dirty: false,
                     last_host_save_flush: Instant::now(),
+                    host_save_flushed_pos: [0.0, 0.0, 0.0],
+                    connected_at: Instant::now(),
+                    restore_received: false,
+                    restore_fallback_done: false,
                 });
             }
         }
@@ -1365,6 +1486,19 @@ fn handle_packet(
                         p.host_save.has_last_pos = true;
                         p.host_save.last_pos = state.pos;
                         p.host_save.last_heading = state.heading;
+                        if state.weapon_hash != 0 && state.weapon_hash != p.host_save.weapon_hash {
+                            p.host_save.weapon_hash = state.weapon_hash;
+                            p.host_save_dirty = true;
+                        }
+                        // Position used to be written only on disconnect; a crash lost it.
+                        let d = [
+                            state.pos[0] - p.host_save_flushed_pos[0],
+                            state.pos[1] - p.host_save_flushed_pos[1],
+                            state.pos[2] - p.host_save_flushed_pos[2],
+                        ];
+                        if d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > HOST_SAVE_MOVE_M * HOST_SAVE_MOVE_M {
+                            p.host_save_dirty = true;
+                        }
                     }
                     jitter.push(elapsed_ms, state);
                 }
@@ -1375,6 +1509,14 @@ fn handle_packet(
                 if p.addr == src {
                     p.last_rx = Instant::now();
                     p.rx_packets += 1;
+                    if cfg.role == Role::Host
+                        && v.occupied
+                        && v.model_key != 0
+                        && v.model_key != p.host_save.last_vehicle_key
+                    {
+                        p.host_save.last_vehicle_key = v.model_key;
+                        p.host_save_dirty = true;
+                    }
                     veh_jitter.push(elapsed_ms, v.clone());
                     p.last_vehicle = Some(v);
                 }
@@ -1385,8 +1527,11 @@ fn handle_packet(
                 if p.addr == src {
                     p.last_rx = Instant::now();
                     p.rx_packets += 1;
-                    if let Ok(mut sh) = SHARED.lock() {
-                        sh.host_clock = Some((w.hour, w.minute, w.second));
+                    if cfg.role == Role::Join {
+                        if let Ok(mut sh) = SHARED.lock() {
+                            sh.host_clock = Some((w.hour, w.minute, w.second));
+                            sh.host_clock_seq = sh.host_clock_seq.wrapping_add(1);
+                        }
                     }
                 }
             }
@@ -1443,8 +1588,10 @@ fn handle_packet(
                             "Received PeerSaveRestore from Host: wallet=${} bank=${} car='{}'",
                             restore.wallet_cash, restore.bank_cash, restore.personal_vehicle_name
                         ));
+                        p.restore_received = true;
                         if let Ok(mut sh) = SHARED.lock() {
                             sh.pending_peer_restore = Some(restore);
+                            sh.pending_restore_is_backup = false;
                         }
                     }
                 }
@@ -1546,6 +1693,36 @@ fn handle_packet(
         | Packet::SaveInfo { .. }
         | Packet::SaveChunkRequest { .. }
         | Packet::SaveChunk { .. } => {}
+    }
+}
+
+/// The joiner's current state in the host-save format, for its local backup.
+fn own_save_snapshot(sh: &engine::SharedBridge) -> PeerSaveRestore {
+    let outfit = sh.local_outfit.as_ref();
+    let pos_ok = sh.local_pos.iter().all(|v| v.is_finite())
+        && (sh.local_pos[0].abs() > 0.1 || sh.local_pos[1].abs() > 0.1);
+    PeerSaveRestore {
+        wallet_cash: sh.local_profile.wallet_cash,
+        bank_cash: sh.local_profile.bank_cash,
+        stash_cash: sh.local_profile.stash_cash,
+        char_hash: sh.local_char_hash,
+        model_key: sh.local_model_key,
+        outfit_hash: outfit.map(|o| o.outfit_hash).unwrap_or(0),
+        worn_items: outfit.map(|o| o.worn_items.clone()).unwrap_or_default(),
+        personal_vehicle_key: sh.local_profile.personal_vehicle_key,
+        personal_vehicle_name: sh.local_profile.personal_vehicle_name.clone(),
+        weapon_loadout_idx: sh.local_profile.weapon_loadout_idx,
+        storage_summary: sh.local_profile.storage_summary.clone(),
+        has_last_pos: pos_ok,
+        last_pos: sh.local_pos,
+        last_heading: sh.local_heading,
+        weapon_hash: sh.local_weapon_hash,
+        last_vehicle_key: sh
+            .local_vehicle
+            .as_ref()
+            .filter(|v| v.occupied)
+            .map(|v| v.model_key)
+            .unwrap_or(0),
     }
 }
 
@@ -1777,7 +1954,7 @@ fn write_launcher_status(
     let toast = overlay::current_toast();
     let net_json = match net.filter(|_| peer_connected) {
         Some(n) => format!(
-            "{{ \"jitter_ms\": {:.1}, \"delay_ms\": {}, \"peer_send_ms\": {:.0}, \"ext_pct\": {:.1}, \"stale\": {}, \"rx_per_sec\": {:.0}, \"p2_distance_m\": {} }}",
+            "{{ \"jitter_ms\": {:.1}, \"delay_ms\": {}, \"peer_send_ms\": {:.0}, \"ext_pct\": {:.1}, \"stale\": {}, \"rx_per_sec\": {:.0}, \"p2_distance_m\": {}, \"p2_moves_per_sec\": {:.0}, \"p2_rebuilds\": {} }}",
             n.jitter_ms,
             n.delay_ms,
             n.peer_send_ms,
@@ -1786,7 +1963,9 @@ fn write_launcher_status(
             n.rx_per_sec,
             n.p2_distance_m
                 .map(|d| format!("{:.1}", d))
-                .unwrap_or_else(|| "null".to_string())
+                .unwrap_or_else(|| "null".to_string()),
+            n.p2_moves_per_sec,
+            n.p2_rebuilds
         ),
         None => "null".to_string(),
     };
@@ -1902,7 +2081,10 @@ fn log_status_snapshot(
                 s.local_profile.bank_cash,
                 s.local_profile.personal_vehicle_name
             ),
-            format!("ped={} veh={}", s.p2_ped_spawned, s.p2_veh_spawned),
+            format!(
+                "ped={} veh={} rebuilds={} moved_frames={} save_applied={}",
+                s.p2_ped_spawned, s.p2_veh_spawned, s.p2_rebuilds, s.p2_moves, s.restore_settled
+            ),
         ),
         None => ("busy".into(), "busy".into(), "busy".into(), "busy".into()),
     };
