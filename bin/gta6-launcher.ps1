@@ -2,7 +2,7 @@
 # - 1-click swap between Singleplayer (data\, mod dormant) and Online Co-op (data-coop\, F5 menu + Name HUD)
 # - Self-downloads official larp from GitHub (NVIDIA or AMD) AND Co-op Mod from Google Drive automatically
 # - Live 2-way integration with coop_mod.dll (real-time status, ping, invite copy/paste, live rename & controls)
-# - Update check against the author's GitHub releases, with backup + roll back
+# - Update check against the project's GitHub releases, with backup + roll back
 # - Safe Start fail-safe (co-op profile with the mod switched off) and debug toggles
 param(
     [string]$Root = (Split-Path -Parent $PSScriptRoot)
@@ -41,11 +41,11 @@ $lastSessionIni = Join-Path $logsDir 'last-session.ini'
 $updatesIni   = Join-Path $Root 'launcher-updates.ini'
 $backupsDir   = Join-Path $Root 'backups'
 
-# --- Update source (the original author's GitHub releases) ---
-# This build is the author's v4.0.0 plus local changes (smoother sync, host story-save sync,
-# network debug panel, Safe Start). Installing an author release replaces those changes;
-# a backup is always made first and "Roll Back" restores it.
-$LAUNCHER_EDITION = 'v4.0.0-custom'
+# --- Update source (this project's GitHub releases) ---
+# The newest release's larp-coop-mod-pack.zip (+ GTA6-Coop-Launcher.exe) is installed on request
+# (or automatically if enabled); a backup is always made first and "Roll Back" restores it.
+# Keep LAUNCHER_EDITION equal to the release tag this launcher is published in.
+$LAUNCHER_EDITION = 'v4.1.0'
 $BASE_RELEASE_TAG = 'v4.0.0'
 $UPDATE_REPO      = 'marcuslennander-svg/larp-gta6-coop'
 # LARP_COOP_UPDATE_API may point at another URL or a local JSON file (used for testing).
@@ -439,7 +439,7 @@ $btnUpdLarp  = New-StyledBtn $cUpd 'Update larp (GitHub)' 262 126 200 30 $colBtn
 $btnUpdMod   = New-StyledBtn $cUpd 'Update Mod (Google Drive)' 470 126 202 30 $colBtn
 
 # --- CARD 5: Updates, Debug & Fail-safe ---
-$cDbg = New-Card 16 672 688 118 '5. UPDATES, DEBUG && FAIL-SAFE  (Author''s GitHub releases, network debug panel, roll back)'
+$cDbg = New-Card 16 672 688 118 '5. UPDATES, DEBUG && FAIL-SAFE  (GitHub releases, network debug panel, roll back)'
 
 $lblUpd = Add-Lbl $cDbg "Installed: $LAUNCHER_EDITION  |  Updates: not checked yet" 16 33 440 $colText
 $lblUpd.Font = $fontBold
@@ -500,9 +500,9 @@ $btnModLog  = New-StyledBtn $cDbg 'Open coop-mod.log' 528 86 144 24 $colBtn
 
 $tip = New-Object System.Windows.Forms.ToolTip
 $tip.SetToolTip($btnSafe, 'Starts the selected profile with the co-op mod switched OFF. Use it if the mod crashes the game or breaks the screen.')
-$tip.SetToolTip($btnUpdInstall, 'Backs up your current mod + launcher, then installs the author''s release. Roll Back restores the backup.')
+$tip.SetToolTip($btnUpdInstall, 'Backs up your current mod + launcher, then installs the new release. Roll Back restores the backup.')
 $tip.SetToolTip($btnRollback, 'Restores the files saved before the last update (also works for Update Mod).')
-$tip.SetToolTip($chkUpdAutoInstall, 'Install new author releases automatically on start (a backup is still made).')
+$tip.SetToolTip($chkUpdAutoInstall, 'Install new releases automatically on start (a backup is still made).')
 $tip.SetToolTip($chkDbgPanel, 'Live ping, jitter, playback delay, guessed-ahead %, packets and Player 2 distance under the HUD badge. F9 toggles it in-game.')
 $tip.SetToolTip($chkDbgLog, 'Writes extra detail to logs\coop-mod.log (use when reporting a problem).')
 $tip.SetToolTip($chkHostSync, 'When joining, download the Host''s current story save before the game starts.')
@@ -1072,7 +1072,14 @@ $installTracked = @(
 )
 
 function Get-InstalledEdition {
-    Get-Val (Read-SimpleIni $updatesIni) 'installed' $LAUNCHER_EDITION
+    # The newer of: the release last installed by the updater, and this launcher's own edition
+    # (a launcher put in by hand must not offer its own release again as an update).
+    $fromIni = Get-Val (Read-SimpleIni $updatesIni) 'installed' ''
+    if (-not $fromIni) { return $LAUNCHER_EDITION }
+    $vIni = ConvertTo-ReleaseVersion $fromIni
+    $vOwn = ConvertTo-ReleaseVersion $LAUNCHER_EDITION
+    if ($vIni -and $vOwn -and $vOwn -gt $vIni) { return $LAUNCHER_EDITION }
+    $fromIni
 }
 
 function Set-UpdateKeys([hashtable]$Values) {
@@ -1160,7 +1167,7 @@ function Restore-LastBackup {
     [System.Windows.Forms.MessageBox]::Show('Roll back done. Close and reopen the launcher.', 'Roll Back') | Out-Null
 }
 
-# --- Updates from the author's GitHub releases ---
+# --- Updates from the project's GitHub releases ---
 $script:updTask = $null
 $script:updClient = $null
 $script:updBusy = $false
@@ -1264,13 +1271,13 @@ function Complete-UpdateCheck([string]$Json) {
         Set-UpdateLabel "Installed: $installedTag  |  Up to date (latest $tag)" ([System.Drawing.Color]::FromArgb(88, 236, 152))
         $btnUpdInstall.Enabled = $false
         $btnUpdSkip.Enabled = $false
-        if ($script:updManual) { Log-Msg "No update: the newest author release is $tag (you have $installedTag)." }
+        if ($script:updManual) { Log-Msg "No update: the newest release is $tag (you have $installedTag)." }
         return
     }
     if (-not $r.Pack) {
         Set-UpdateLabel "Release $tag has no mod pack  |  see Release Page" $colAmber
         $btnUpdInstall.Enabled = $false
-        Log-Msg "Author release $tag is out, but it has no larp-coop-mod-pack.zip to install automatically."
+        Log-Msg "Release $tag is out, but it has no larp-coop-mod-pack.zip to install automatically."
         return
     }
     if ($skipped -and -not $script:updManual) {
@@ -1281,7 +1288,7 @@ function Complete-UpdateCheck([string]$Json) {
     Set-UpdateLabel "UPDATE AVAILABLE: $tag ($published)  |  Installed: $installedTag" $colAmber
     $btnUpdInstall.Enabled = $true
     $btnUpdSkip.Enabled = $true
-    Log-Msg "Update available from the author: $tag ($published). Click 'Install Update' (a backup is made first)."
+    Log-Msg "Update available: $tag ($published). Click 'Install Update' (a backup is made first)."
     if ($r.Notes) {
         $first = ($r.Notes -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 3) -join ' / '
         if ($first.Length -gt 200) { $first = $first.Substring(0, 200) + '...' }
@@ -1330,10 +1337,10 @@ function Install-ReleaseUpdate([switch]$Auto) {
         $dl = "larp-coop-mod-pack.zip ($([Math]::Round($r.Pack.Size / 1KB)) KB)"
         if ($r.Exe) { $dl += ", GTA6-Coop-Launcher.exe ($([Math]::Round($r.Exe.Size / 1KB)) KB)" }
         $ans = [System.Windows.Forms.MessageBox]::Show(
-            "Install $($r.Tag) from the author's GitHub ($UPDATE_REPO)?`r`n`r`nDownloads: $dl`r`n`r`nThis REPLACES this custom build (smoother Player 2 sync, Host story-save sync, debug panel, Safe Start) with the author's version. Your saves, name and settings are kept.`r`n`r`nA backup is made first. 'Roll Back Last Update' (or RESTORE.cmd in the backups folder) brings this version back.",
+            "Install $($r.Tag) from GitHub ($UPDATE_REPO)?`r`n`r`nDownloads: $dl`r`n`r`nThis replaces the co-op mod and the launcher. Your saves, name and settings are kept. Both players should be on the same version.`r`n`r`nA backup is made first. 'Roll Back Last Update' (or RESTORE.cmd in the backups folder) brings this version back.",
             "Install $($r.Tag)",
             [System.Windows.Forms.MessageBoxButtons]::YesNo,
-            [System.Windows.Forms.MessageBoxIcon]::Warning)
+            [System.Windows.Forms.MessageBoxIcon]::Question)
         if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) { return }
     }
 
