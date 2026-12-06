@@ -7,7 +7,11 @@ param(
     [switch]$Intro,
     [switch]$SeriesS,
     [int]$PipelineWaitMs = 0,
-    [switch]$NoAutoClone
+    [switch]$NoAutoClone,
+    [switch]$NoHostSaveSync,
+    # Fail-safe: start the same profile with the co-op mod switched off (LARP_NO_MODS=1).
+    # Use it when the mod crashes the game or breaks the screen.
+    [switch]$SafeMode
 )
 $ErrorActionPreference = 'Stop'
 
@@ -90,6 +94,53 @@ try {
         }
     }
 
+    # Joiner: always continue the Host's story. Download the Host's current story save from the
+    # Host's running game and install it into data-$Slot\ before starting. Your previous co-op
+    # saves go to backups\host-sync-*; your own graphics/controls settings are kept.
+    # Skip with -NoHostSaveSync or `sync_host_save = off` in mods\coop.ini.
+    $coopIni = Join-Path (Join-Path $here 'mods') 'coop.ini'
+    $coop = @{}
+    if (Test-Path -LiteralPath $coopIni) {
+        foreach ($line in Get-Content -LiteralPath $coopIni) {
+            $t = ($line -replace '[;#].*$', '').Trim()
+            if ($t -match '^([^=]+)=(.*)$') { $coop[$Matches[1].Trim().ToLowerInvariant()] = $Matches[2].Trim() }
+        }
+    }
+    if ($SafeMode) {
+        Write-Host ''
+        Write-Host 'SAFE START: the co-op mod is OFF for this session (no F5 menu, no Player 2).' -ForegroundColor Yellow
+    }
+    if (-not $SafeMode -and -not $NoHostSaveSync -and $coop['role'] -eq 'join' -and $coop['host'] -and $coop['sync_host_save'] -ne 'off') {
+        $bot = Join-Path (Join-Path $here 'tools') 'coop-bot.exe'
+        $syncLog = Join-Path $logs 'host-save-sync.log'
+        if (Test-Path -LiteralPath $bot) {
+            Write-Host ''
+            Write-Host "Syncing story progress from the Host ($($coop['host']))..." -ForegroundColor Cyan
+            $token = if ($coop['token']) { $coop['token'] } else { 'coop-dev-1234' }
+            $code = 99
+            Set-Content -LiteralPath $syncLog -Value "[$(Get-Date -Format s)] host save sync" -Encoding UTF8
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                & $bot --fetch-host-save --target $coop['host'] --token $token --data-dir $profileDataDir --backup-dir (Join-Path $here 'backups') --wait 45 2>&1 |
+                    ForEach-Object { $l = "$_"; Add-Content -LiteralPath $syncLog -Value $l -Encoding UTF8; $l } | Out-Host
+                $code = $LASTEXITCODE
+            } catch {
+                "$_" | Out-File -FilePath $syncLog -Append -Encoding utf8
+            } finally {
+                $ErrorActionPreference = $prevEap
+            }
+            switch ($code) {
+                0 { Write-Host 'Story progress synced with the Host.' -ForegroundColor Green }
+                3 { Write-Host "[WARN] The Host's game did not answer (the Host must be in-game first). Using your last co-op save." -ForegroundColor Yellow }
+                4 { Write-Host '[WARN] The Host refused the request (check token / game version). Using your last co-op save.' -ForegroundColor Yellow }
+                default { Write-Host "[WARN] Story sync failed (code $code, see logs\host-save-sync.log). Using your last co-op save." -ForegroundColor Yellow }
+            }
+        } else {
+            Write-Host '[WARN] tools\coop-bot.exe is missing - cannot sync the Host''s story save.' -ForegroundColor Yellow
+        }
+    }
+
     # Read options.ini identically to bin\launch.ps1
     $ini = Join-Path $here 'options.ini'
     $opt = @{
@@ -128,6 +179,8 @@ try {
     $env:LARP_FRAME_RATE  = $opt['frame_rate']
     $env:LARP_DLSS_PATH   = Join-Path $bin 'dlss'
     $env:LARP_FSR_PATH    = Join-Path $bin 'fsr'
+    $env:LARP_DISPLAY_MODE = 'borderless-fullscreen'  # fill the whole monitor, no window frame
+    if ($SafeMode) { $env:LARP_NO_MODS = '1' }
 
     if ($opt['wave_lanes'] -ne 'default') { $env:LARP_HOST_MAX_WAVE = $opt['wave_lanes'] }
     if ($opt['darner_mouse'] -eq 'on') { $env:LARP_MNK = '1' }
@@ -171,6 +224,13 @@ try {
         Remove-Item -LiteralPath "$log.err" -Force -ErrorAction SilentlyContinue
     }
     Write-Host "exit $($p.ExitCode)"
+    # Lets the launcher suggest Safe Start after a crash.
+    Set-Content -LiteralPath (Join-Path $logs 'last-session.ini') -Encoding ASCII -Value @(
+        "slot = $Slot",
+        "safe_mode = $(if ($SafeMode) { 'on' } else { 'off' })",
+        "exit_code = $($p.ExitCode)",
+        "ended = $(Get-Date -Format s)"
+    )
     if ($p.ExitCode -ne 0) {
         Fail-And-Pause "larp.exe exited with code $($p.ExitCode). Check details below (common cause: wrong game_scarlett_master.exe build/hash, or missing Visual C++ / GPU driver)." $log
     }

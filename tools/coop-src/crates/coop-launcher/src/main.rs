@@ -159,6 +159,8 @@ fn main() {
         .arg(&launcher_ps1)
         .arg("-Root")
         .arg(&root)
+        // Lets the launcher's updater replace (and back up) the exe that started it.
+        .env("LARP_COOP_LAUNCHER_EXE", &exe_path)
         .current_dir(&root)
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();

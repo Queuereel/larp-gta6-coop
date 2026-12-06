@@ -48,6 +48,8 @@ pub struct SharedBridge {
     pub local_profile: ProfileSync,
     pub local_outfit: Option<OutfitSync>,
     pub local_outfit_dirty: bool,
+    /// Every frame the game captured since the network thread last sent (oldest first).
+    pub local_frames: Vec<LocalFrame>,
     pub p2_ped_spawned: bool,
     pub p2_veh_spawned: bool,
     pub log_events: Vec<String>,
@@ -98,6 +100,7 @@ impl SharedBridge {
             },
             local_outfit: None,
             local_outfit_dirty: false,
+            local_frames: Vec::new(),
             p2_ped_spawned: false,
             p2_veh_spawned: false,
             log_events: Vec::new(),
@@ -123,6 +126,14 @@ impl SharedBridge {
             self.log_events.push(msg);
         }
     }
+}
+
+/// One captured game frame of the local player, stamped with the time the game read it.
+#[derive(Debug, Clone)]
+pub struct LocalFrame {
+    pub capture_ms: u64,
+    pub player: PlayerState,
+    pub vehicle: Option<VehicleState>,
 }
 
 struct SeenThread {
@@ -485,6 +496,12 @@ impl EngineRuntime {
             }
             Err(_) => return,
         };
+        // Blend Player 2 for this exact game frame instead of using the copy the network
+        // thread made up to one tick ago. Falls back to that copy if the buffer is busy.
+        let (remote_player, remote_vehicle) = match crate::remote::sample_for_game_frame() {
+            Some((p, v)) => (p.or(remote_player), v.or(remote_vehicle)),
+            None => (remote_player, remote_vehicle),
+        };
         self.role = cur_role;
         if !cur_player_name.is_empty() && cur_player_name != self.player_name {
             self.player_name = cur_player_name;
@@ -497,6 +514,7 @@ impl EngineRuntime {
 
         // 1. Read local Player 1
         let me = self.natives.player_ped_id();
+        let capture_ms = crate::remote::now_ms();
         let mut has_live_player = false;
         let mut local_pos = [0.0f32; 3];
         let mut local_vel = [0.0f32; 3];
@@ -824,6 +842,21 @@ impl EngineRuntime {
             sh.local_vehicle = local_veh_state;
             sh.local_clock = local_clock;
             sh.local_profile = prof_sync;
+            // Queue this frame so the network thread sends every fresh capture exactly once,
+            // stamped with the time the game actually read it (not when it was sent).
+            let player = build_local_player_packet(0, capture_ms as u32, &sh);
+            let vehicle = sh.local_vehicle.clone().map(|mut v| {
+                v.tick_ms = capture_ms as u32;
+                v
+            });
+            if sh.local_frames.len() >= 16 {
+                sh.local_frames.remove(0);
+            }
+            sh.local_frames.push(LocalFrame {
+                capture_ms,
+                player,
+                vehicle,
+            });
             if outfit_dirty {
                 if let Some(ref o) = self.last_local_outfit {
                     sh.local_outfit = Some(o.clone());

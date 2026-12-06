@@ -8,9 +8,14 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const MENU_W: i32 = 410;
-const MENU_H: i32 = 540;
+const MENU_H: i32 = 590;
 const HUD_W: i32 = 410;
 const HUD_H: i32 = 34;
+/// Height of the network debug panel drawn under the HUD badge.
+const DEBUG_H: i32 = 176;
+/// Ping samples kept for the sparkline (one per second).
+const PING_HISTORY: usize = 60;
+const MAX_VISIBLE_ROWS: usize = 10;
 
 const WS_POPUP: u32 = 0x8000_0000;
 const WS_EX_TOPMOST: u32 = 0x0000_0008;
@@ -23,6 +28,7 @@ const SW_HIDE: i32 = 0;
 const SW_SHOWNOACTIVATE: i32 = 4;
 const SWP_NOACTIVATE: u32 = 0x0010;
 const SWP_NOSIZE: u32 = 0x0001;
+const SWP_NOMOVE: u32 = 0x0002;
 const HWND_TOPMOST: *mut c_void = -1isize as *mut c_void;
 const PM_REMOVE: u32 = 0x0001;
 const WM_PAINT: u32 = 0x000F;
@@ -33,6 +39,7 @@ const DT_RIGHT: u32 = 0x0002;
 const DT_VCENTER: u32 = 0x0004;
 const DT_SINGLELINE: u32 = 0x0020;
 const DT_END_ELLIPSIS: u32 = 0x8000;
+const DT_NOPREFIX: u32 = 0x0800;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -219,6 +226,30 @@ pub enum MenuCommand {
     EquipWeaponLoadout(usize),
     TeleportToPeer,
     SendCash(i64),
+
+    // Network & Debug
+    ToggleDebugPanel,
+    /// Fail-safe: throws away Player 2's buffered movement so it re-syncs from fresh packets.
+    ResyncPeer,
+    LogStatus,
+}
+
+/// Live network numbers shown on the debug panel and the Network page.
+#[derive(Debug, Clone, Default)]
+pub struct NetDebug {
+    pub jitter_ms: f32,
+    pub delay_ms: u64,
+    pub peer_send_ms: f32,
+    /// Share of Player 2 frames that had to be guessed ahead, over the last second.
+    pub ext_pct_recent: f32,
+    pub dropped_stale: u64,
+    pub tx_packets: u64,
+    pub rx_packets: u64,
+    pub rx_per_sec: f32,
+    pub ms_since_rx: Option<u64>,
+    pub p2_distance_m: Option<f32>,
+    pub game_fps: f32,
+    pub ping_history: std::collections::VecDeque<f32>,
 }
 
 /// Live UI view-model updated by the worker/engine threads and rendered by the overlay thread.
@@ -251,6 +282,8 @@ pub struct MenuSnapshot {
     pub wardrobe_items: Vec<WardrobeMenuItem>,
     pub toast: String,
     pub toast_until: Option<Instant>,
+    pub show_debug_panel: bool,
+    pub net: NetDebug,
 }
 
 impl Default for MenuSnapshot {
@@ -283,6 +316,8 @@ impl Default for MenuSnapshot {
             wardrobe_items: Vec::new(),
             toast: "Press F5 anytime to open Co-op Menu".to_string(),
             toast_until: None,
+            show_debug_panel: false,
+            net: NetDebug::default(),
         }
     }
 }
@@ -295,6 +330,77 @@ enum Page {
     Wardrobe,
     VehicleStorage,
     MoneySave,
+    Network,
+}
+
+impl Page {
+    fn crumb(self) -> &'static str {
+        match self {
+            Page::Main => "MAIN",
+            Page::Connection => "MAIN > CONNECTION",
+            Page::Character => "MAIN > CHARACTER",
+            Page::Wardrobe => "MAIN > CHARACTER > WARDROBE",
+            Page::VehicleStorage => "MAIN > VEHICLE",
+            Page::MoneySave => "MAIN > MONEY",
+            Page::Network => "MAIN > NETWORK & DEBUG",
+        }
+    }
+}
+
+/// One-line help shown under the rows for the selected entry.
+fn row_help(page: Page, idx: usize) -> &'static str {
+    match (page, idx) {
+        (Page::Main, 0) => "Connect, host, change name, invites, UPnP.",
+        (Page::Main, 1) => "Switch Jason / Lucia / NPC and sync clothes.",
+        (Page::Main, 2) => "Summon or save your personal car and weapons.",
+        (Page::Main, 3) => "Send cash and manage Player 2's save on the host.",
+        (Page::Main, 4) => "Live ping, jitter, delay and fail-safe tools.",
+        (Page::Main, 5) => "Teleport next to the other player.",
+        (Page::Main, 6) => "Start or stop the co-op connection right now.",
+        (Page::Connection, 1) => "Copy a name to the clipboard, then press Enter.",
+        (Page::Connection, 2) => "Left/Right switches between Host and Join.",
+        (Page::Connection, 3) => "Opens your router port automatically (reconnect).",
+        (Page::Connection, 6) => "Copy the host's invite first, then press Enter.",
+        (Page::Connection, 7) => "Re-reads mods\\coop.ini after launcher changes.",
+        (Page::Character, 2) => "Left/Right picks a model, Enter switches.",
+        (Page::VehicleStorage, 2) => "Left/Right picks a car, Enter summons it.",
+        (Page::VehicleStorage, 3) => "Left/Right picks a loadout, Enter equips it.",
+        (Page::MoneySave, 0) => "Left/Right picks the amount, Enter sends it.",
+        (Page::Network, 0) => "Small live panel under the badge. Hotkey: F9.",
+        (Page::Network, 1) => "Round trip to the other player. Under 80 ms is great.",
+        (Page::Network, 2) => "How uneven packet arrival is. Lower is smoother.",
+        (Page::Network, 3) => "How far behind P2 is drawn to hide jitter.",
+        (Page::Network, 4) => "How often the other game sends its position.",
+        (Page::Network, 5) => "Frames where P2's position had to be guessed.",
+        (Page::Network, 6) => "Late packets that arrived after newer ones.",
+        (Page::Network, 7) => "Packets received / sent, and the receive rate.",
+        (Page::Network, 8) => "Distance between you and Player 2.",
+        (Page::Network, 9) => "Fail-safe: fixes a stuck or rubber-banding P2.",
+        (Page::Network, 10) => "Fail-safe: drops the connection immediately.",
+        (Page::Network, 11) => "Writes a full status line to logs (same as F8).",
+        _ => "",
+    }
+}
+
+/// 0..=4 bars from ping and jitter, for the signal meter.
+fn signal_bars(rtt: Option<f32>, jitter: f32, connected: bool) -> u8 {
+    let Some(rtt) = rtt.filter(|_| connected) else {
+        return 0;
+    };
+    let score = rtt + jitter * 4.0;
+    if score < 60.0 {
+        4
+    } else if score < 120.0 {
+        3
+    } else if score < 200.0 {
+        2
+    } else {
+        1
+    }
+}
+
+fn fmt_opt_ms(v: Option<f32>) -> String {
+    v.map(|r| format!("{:.0} ms", r)).unwrap_or_else(|| "---".into())
 }
 
 struct MenuUiState {
@@ -434,6 +540,13 @@ impl MenuUiState {
                         MenuRow {
                             label: "Money & Host Player 2 Save".into(),
                             value: format!("{} >", money_val),
+                        },
+                        MenuRow {
+                            label: "Network & Debug / Fail-safe".into(),
+                            value: format!(
+                                "{} >",
+                                if s.peer_connected { fmt_opt_ms(s.rtt_ms) } else { "---".into() }
+                            ),
                         },
                         MenuRow {
                             label: format!("Teleport to {}", peer_lbl),
@@ -652,6 +765,80 @@ impl MenuUiState {
                     ],
                 )
             }
+            Page::Network => {
+                let n = &s.net;
+                let live = s.peer_connected;
+                let dash = || "---".to_string();
+                (
+                    "NETWORK & DEBUG",
+                    vec![
+                        MenuRow {
+                            label: "Network Debug Panel  [F9]".into(),
+                            value: if s.show_debug_panel { "< On >" } else { "< Off >" }.into(),
+                        },
+                        MenuRow {
+                            label: "Ping (round trip)".into(),
+                            value: if live { fmt_opt_ms(s.rtt_ms) } else { dash() },
+                        },
+                        MenuRow {
+                            label: "Jitter".into(),
+                            value: if live { format!("{:.1} ms", n.jitter_ms) } else { dash() },
+                        },
+                        MenuRow {
+                            label: "Playback Delay".into(),
+                            value: if live { format!("{} ms", n.delay_ms) } else { dash() },
+                        },
+                        MenuRow {
+                            label: "Peer Send Interval".into(),
+                            value: if live && n.peer_send_ms > 0.0 {
+                                format!("{:.0} ms ({:.0}/s)", n.peer_send_ms, 1000.0 / n.peer_send_ms)
+                            } else {
+                                dash()
+                            },
+                        },
+                        MenuRow {
+                            label: "Guessed Ahead (last 1 s)".into(),
+                            value: if live { format!("{:.1} %", n.ext_pct_recent) } else { dash() },
+                        },
+                        MenuRow {
+                            label: "Late Packets (total)".into(),
+                            value: if live { n.dropped_stale.to_string() } else { dash() },
+                        },
+                        MenuRow {
+                            label: if live {
+                                format!("Packets In / Out  ({:.0}/s)", n.rx_per_sec)
+                            } else {
+                                "Packets In / Out".into()
+                            },
+                            value: if live {
+                                format!("{} / {}", n.rx_packets, n.tx_packets)
+                            } else {
+                                dash()
+                            },
+                        },
+                        MenuRow {
+                            label: "Player 2 Distance".into(),
+                            value: n
+                                .p2_distance_m
+                                .filter(|_| live)
+                                .map(|d| format!("{:.1} m", d))
+                                .unwrap_or_else(dash),
+                        },
+                        MenuRow {
+                            label: "Resync Player 2 (fail-safe)".into(),
+                            value: if live { "RESYNC" } else { "---" }.into(),
+                        },
+                        MenuRow {
+                            label: "Emergency Disconnect (fail-safe)".into(),
+                            value: if s.net_active { "STOP" } else { "OFFLINE" }.into(),
+                        },
+                        MenuRow {
+                            label: "Write Status to Log  [F8]".into(),
+                            value: "LOG".into(),
+                        },
+                    ],
+                )
+            }
         }
     }
 
@@ -664,7 +851,7 @@ impl MenuUiState {
             if self.cursor >= len {
                 self.cursor = len - 1;
             }
-            let max_vis = 10usize;
+            let max_vis = MAX_VISIBLE_ROWS;
             if self.cursor < self.scroll {
                 self.scroll = self.cursor;
             } else if self.cursor >= self.scroll + max_vis {
@@ -702,6 +889,7 @@ impl MenuUiState {
             (Page::Connection, 3) => {
                 self.commands.push(MenuCommand::ToggleUpnp);
             }
+            (Page::Network, 0) => self.commands.push(MenuCommand::ToggleDebugPanel),
             (Page::Connection, 4) => {
                 self.commands.push(MenuCommand::ToggleHudBadge);
             }
@@ -750,8 +938,13 @@ impl MenuUiState {
                 self.cursor = 0;
                 self.scroll = 0;
             }
-            (Page::Main, 4) => self.commands.push(MenuCommand::TeleportToPeer),
-            (Page::Main, 5) => self.commands.push(MenuCommand::SetNetActive(!self.snap.net_active)),
+            (Page::Main, 4) => {
+                self.page = Page::Network;
+                self.cursor = 0;
+                self.scroll = 0;
+            }
+            (Page::Main, 5) => self.commands.push(MenuCommand::TeleportToPeer),
+            (Page::Main, 6) => self.commands.push(MenuCommand::SetNetActive(!self.snap.net_active)),
 
             (Page::Connection, 0) => {
                 self.commands.push(MenuCommand::SetNetActive(!self.snap.net_active))
@@ -795,6 +988,15 @@ impl MenuUiState {
                 self.commands.push(MenuCommand::SendCash(amt));
             }
             (Page::MoneySave, 4) => self.commands.push(MenuCommand::SavePeerNow),
+
+            (Page::Network, 0) => self.commands.push(MenuCommand::ToggleDebugPanel),
+            (Page::Network, 9) => self.commands.push(MenuCommand::ResyncPeer),
+            (Page::Network, 10) => {
+                if self.snap.net_active {
+                    self.commands.push(MenuCommand::SetNetActive(false))
+                }
+            }
+            (Page::Network, 11) => self.commands.push(MenuCommand::LogStatus),
             _ => {}
         }
     }
@@ -807,10 +1009,18 @@ impl MenuUiState {
                 self.cursor = 4;
                 self.scroll = 0;
             }
-            _ => {
+            other => {
+                // Land back on the Main row that opened this page.
+                self.cursor = match other {
+                    Page::Character => 1,
+                    Page::VehicleStorage => 2,
+                    Page::MoneySave => 3,
+                    Page::Network => 4,
+                    _ => 0,
+                };
                 self.page = Page::Main;
-                self.cursor = 0;
                 self.scroll = 0;
+                self.clamp_cursor();
             }
         }
     }
@@ -865,15 +1075,25 @@ unsafe extern "system" fn wnd_proc(
         let mut ps: PaintStruct = std::mem::zeroed();
         let hdc = BeginPaint(hwnd, &mut ps);
         if !hdc.is_null() {
-            let is_menu = UI_STATE
+            let (is_menu, hud, dbg) = UI_STATE
                 .lock()
                 .ok()
-                .and_then(|g| g.as_ref().map(|st| st.visible))
-                .unwrap_or(false);
+                .and_then(|g| {
+                    g.as_ref()
+                        .map(|st| (st.visible, st.snap.show_hud_badge, st.snap.show_debug_panel))
+                })
+                .unwrap_or((false, false, false));
             if is_menu {
                 paint_menu(hdc);
             } else {
-                paint_hud_badge(hdc);
+                let mut y = 0;
+                if hud {
+                    paint_hud_badge(hdc, 0);
+                    y = HUD_H;
+                }
+                if dbg {
+                    paint_debug_panel(hdc, y);
+                }
             }
         }
         EndPaint(hwnd, &mut ps);
@@ -882,7 +1102,228 @@ unsafe extern "system" fn wnd_proc(
     DefWindowProcW(hwnd, msg, w_param, l_param)
 }
 
-unsafe fn paint_hud_badge(hdc: *mut c_void) {
+/// Height of the compact (menu closed) window for the given toggles; 0 = nothing to show.
+fn compact_height(hud: bool, debug: bool) -> i32 {
+    (if hud { HUD_H } else { 0 }) + (if debug { DEBUG_H } else { 0 })
+}
+
+unsafe fn fill(hdc: *mut c_void, l: i32, t: i32, r: i32, b: i32, col: u32) {
+    let br = CreateSolidBrush(col);
+    let rc = Rect {
+        left: l,
+        top: t,
+        right: r,
+        bottom: b,
+    };
+    FillRect(hdc, &rc, br);
+    DeleteObject(br);
+}
+
+/// Four rising bars like a phone signal meter.
+unsafe fn draw_signal_bars(hdc: *mut c_void, x: i32, bottom: i32, bars: u8) {
+    let on = match bars {
+        4 => rgb(80, 240, 140),
+        3 => rgb(170, 230, 90),
+        2 => rgb(255, 200, 80),
+        1 => rgb(235, 95, 95),
+        _ => rgb(90, 96, 112),
+    };
+    for i in 0..4i32 {
+        let h = 5 + i * 4;
+        let col = if (i as u8) < bars { on } else { rgb(60, 66, 84) };
+        fill(hdc, x + i * 6, bottom - h, x + i * 6 + 4, bottom, col);
+    }
+}
+
+/// Green/amber/red for a value where lower is better.
+fn grade_col(v: f32, good: f32, ok: f32) -> u32 {
+    if v <= good {
+        rgb(80, 240, 140)
+    } else if v <= ok {
+        rgb(255, 200, 80)
+    } else {
+        rgb(235, 95, 95)
+    }
+}
+
+unsafe fn paint_debug_panel(hdc: *mut c_void, y_off: i32) {
+    let w = HUD_W;
+    let h = DEBUG_H;
+    let mem_dc = CreateCompatibleDC(hdc);
+    let bmp = CreateCompatibleBitmap(hdc, w, h);
+    let old_bmp = SelectObject(mem_dc, bmp);
+    let face = to_wide("Segoe UI");
+    let font_title = CreateFontW(14, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 4, 0, face.as_ptr());
+    let font_lbl = CreateFontW(14, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, face.as_ptr());
+    let font_val = CreateFontW(15, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 4, 0, face.as_ptr());
+
+    fill(mem_dc, 0, 0, w, h, rgb(12, 14, 21));
+    fill(mem_dc, 0, 0, 5, h, rgb(0, 175, 208));
+    fill(mem_dc, 5, h - 2, w, h, rgb(38, 44, 62));
+
+    let snap = UI_STATE
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|st| st.snap.clone()))
+        .unwrap_or_default();
+    let n = &snap.net;
+    let live = snap.peer_connected;
+
+    SetBkMode(mem_dc, TRANSPARENT_BK);
+    let old_font = SelectObject(mem_dc, font_title);
+    SetTextColor(mem_dc, rgb(125, 210, 230));
+    draw_text_rect(mem_dc, "NETWORK DEBUG", 14, 4, 200, 24, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    SetTextColor(mem_dc, rgb(120, 130, 150));
+    draw_text_rect(
+        mem_dc,
+        &format!("game {:.0} fps   [F9]", n.game_fps),
+        200,
+        4,
+        w - 44,
+        24,
+        DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+    );
+    draw_signal_bars(
+        mem_dc,
+        w - 36,
+        22,
+        signal_bars(snap.rtt_ms, n.jitter_ms, live),
+    );
+
+    // Two columns of label/value pairs.
+    let dash = "---".to_string();
+    let rtt = snap.rtt_ms.unwrap_or(0.0);
+    let cells: [(&str, String, u32); 8] = [
+        (
+            "Ping",
+            if live { fmt_opt_ms(snap.rtt_ms) } else { dash.clone() },
+            if live { grade_col(rtt, 80.0, 160.0) } else { rgb(120, 130, 150) },
+        ),
+        (
+            "Jitter",
+            if live { format!("{:.1} ms", n.jitter_ms) } else { dash.clone() },
+            if live { grade_col(n.jitter_ms, 8.0, 20.0) } else { rgb(120, 130, 150) },
+        ),
+        (
+            "Delay",
+            if live { format!("{} ms", n.delay_ms) } else { dash.clone() },
+            rgb(236, 240, 248),
+        ),
+        (
+            "Guessed",
+            if live { format!("{:.1} %", n.ext_pct_recent) } else { dash.clone() },
+            if live { grade_col(n.ext_pct_recent, 2.0, 10.0) } else { rgb(120, 130, 150) },
+        ),
+        (
+            "P2 send",
+            if live && n.peer_send_ms > 0.0 {
+                format!("{:.0} ms", n.peer_send_ms)
+            } else {
+                dash.clone()
+            },
+            rgb(236, 240, 248),
+        ),
+        (
+            "Last pkt",
+            match n.ms_since_rx.filter(|_| live) {
+                Some(ms) => format!("{} ms ago", ms),
+                None => dash.clone(),
+            },
+            match n.ms_since_rx.filter(|_| live) {
+                Some(ms) => grade_col(ms as f32, 100.0, 500.0),
+                None => rgb(120, 130, 150),
+            },
+        ),
+        (
+            "In / Out",
+            if live {
+                format!("{:.0}/s  {}/{}", n.rx_per_sec, n.rx_packets, n.tx_packets)
+            } else {
+                dash.clone()
+            },
+            rgb(236, 240, 248),
+        ),
+        (
+            "P2 dist",
+            n.p2_distance_m
+                .filter(|_| live)
+                .map(|d| format!("{:.1} m", d))
+                .unwrap_or_else(|| dash.clone()),
+            rgb(236, 240, 248),
+        ),
+    ];
+    let col_w = (w - 20) / 2;
+    for (i, (lbl, val, col)) in cells.iter().enumerate() {
+        let cx = 14 + (i as i32 % 2) * col_w;
+        let cy = 28 + (i as i32 / 2) * 21;
+        SelectObject(mem_dc, font_lbl);
+        SetTextColor(mem_dc, rgb(140, 150, 170));
+        draw_text_rect(mem_dc, lbl, cx, cy, cx + 64, cy + 20, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(mem_dc, font_val);
+        SetTextColor(mem_dc, *col);
+        draw_text_rect(
+            mem_dc,
+            val,
+            cx + 62,
+            cy,
+            cx + col_w - 8,
+            cy + 20,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+    }
+
+    // Ping sparkline (last 60 s).
+    let gx0 = 14;
+    let gx1 = w - 14;
+    let gy0 = 116;
+    let gy1 = h - 10;
+    fill(mem_dc, gx0, gy0, gx1, gy1, rgb(20, 24, 35));
+    if !n.ping_history.is_empty() {
+        let peak = n.ping_history.iter().cloned().fold(50.0f32, f32::max);
+        let span = (gy1 - gy0 - 2) as f32;
+        let bar_w = ((gx1 - gx0) / PING_HISTORY as i32).max(1);
+        let start = gx1 - bar_w * n.ping_history.len() as i32;
+        for (i, v) in n.ping_history.iter().enumerate() {
+            let bh = ((v / peak) * span).max(1.0) as i32;
+            let x = start + i as i32 * bar_w;
+            fill(mem_dc, x, gy1 - 1 - bh, x + bar_w - 1, gy1 - 1, grade_col(*v, 80.0, 160.0));
+        }
+        SelectObject(mem_dc, font_lbl);
+        SetTextColor(mem_dc, rgb(120, 130, 150));
+        draw_text_rect(
+            mem_dc,
+            &format!("ping 60s  peak {:.0} ms", peak),
+            gx0 + 4,
+            gy0,
+            gx1,
+            gy0 + 16,
+            DT_LEFT | DT_SINGLELINE,
+        );
+    } else {
+        SelectObject(mem_dc, font_lbl);
+        SetTextColor(mem_dc, rgb(120, 130, 150));
+        draw_text_rect(
+            mem_dc,
+            if live { "collecting ping..." } else { "waiting for Player 2..." },
+            gx0,
+            gy0,
+            gx1,
+            gy1,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+    }
+
+    BitBlt(hdc, 0, y_off, w, h, mem_dc, 0, 0, SRCCOPY);
+    SelectObject(mem_dc, old_font);
+    SelectObject(mem_dc, old_bmp);
+    DeleteObject(font_title);
+    DeleteObject(font_lbl);
+    DeleteObject(font_val);
+    DeleteObject(bmp);
+    DeleteDC(mem_dc);
+}
+
+unsafe fn paint_hud_badge(hdc: *mut c_void, y_off: i32) {
     let mem_dc = CreateCompatibleDC(hdc);
     let bmp = CreateCompatibleBitmap(hdc, HUD_W, HUD_H);
     let old_bmp = SelectObject(mem_dc, bmp);
@@ -992,7 +1433,7 @@ unsafe fn paint_hud_badge(hdc: *mut c_void) {
         DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
     );
 
-    BitBlt(hdc, 0, 0, HUD_W, HUD_H, mem_dc, 0, 0, SRCCOPY);
+    BitBlt(hdc, 0, y_off, HUD_W, HUD_H, mem_dc, 0, 0, SRCCOPY);
 
     SelectObject(mem_dc, old_font);
     SelectObject(mem_dc, old_bmp);
@@ -1049,8 +1490,8 @@ unsafe fn paint_menu(hdc: *mut c_void) {
     // Snapshot UI state for rendering
     let render_data = UI_STATE.lock().ok().and_then(|g| {
         g.as_ref().map(|st| {
-            let (title, rows) = st.rows();
-            (title, rows, st.cursor, st.scroll, st.snap.clone())
+            let (_, rows) = st.rows();
+            (st.page, rows, st.cursor, st.scroll, st.snap.clone())
         })
     });
 
@@ -1075,8 +1516,8 @@ unsafe fn paint_menu(hdc: *mut c_void) {
         DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
 
-    if let Some((page_title, rows, cursor, scroll, snap)) = render_data {
-        // Subheader status bar
+    if let Some((page, rows, cursor, scroll, snap)) = render_data {
+        // Subheader: breadcrumb on the left, link status + signal meter on the right.
         let sub = Rect {
             left: 0,
             top: 55,
@@ -1087,15 +1528,11 @@ unsafe fn paint_menu(hdc: *mut c_void) {
         let status_txt = if !snap.net_active {
             "OFFLINE".to_string()
         } else if snap.peer_connected {
-            let rtt = snap
-                .rtt_ms
-                .map(|r| format!("{:.0}ms", r))
-                .unwrap_or_else(|| "...".into());
-            format!("CONNECTED: {} ({})", snap.peer_name, rtt)
+            format!("LIVE: {}", snap.peer_name)
         } else if snap.role == Role::Host {
-            format!("HOSTING (UDP {})", snap.listen_port)
+            format!("HOSTING :{}", snap.listen_port)
         } else {
-            format!("JOINING {}", snap.host_addr)
+            "JOINING...".to_string()
         };
         let status_col = if !snap.net_active {
             rgb(230, 95, 95)
@@ -1105,17 +1542,26 @@ unsafe fn paint_menu(hdc: *mut c_void) {
             rgb(255, 200, 80)
         };
 
-        SelectObject(mem_dc, font_sub);
+        SelectObject(mem_dc, font_small);
         SetTextColor(mem_dc, rgb(185, 195, 215));
-        draw_text_rect(mem_dc, page_title, 14, 55, 205, 86, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        draw_text_rect(mem_dc, page.crumb(), 14, 55, 230, 86, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        SelectObject(mem_dc, font_sub);
         SetTextColor(mem_dc, status_col);
-        draw_text_rect(mem_dc, &status_txt, 195, 55, MENU_W - 14, 86, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        draw_text_rect(mem_dc, &status_txt, 230, 55, MENU_W - 46, 86, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        draw_signal_bars(
+            mem_dc,
+            MENU_W - 38,
+            79,
+            signal_bars(snap.rtt_ms, snap.net.jitter_ms, snap.peer_connected),
+        );
 
-        // Rows (up to 10 visible)
+        // Rows
         SelectObject(mem_dc, font_row);
         let row_h = 36;
         let top_y = 94;
-        let max_vis = 10usize;
+        let max_vis = MAX_VISIBLE_ROWS;
+        let needs_scroll = rows.len() > max_vis;
+        let row_right = if needs_scroll { MENU_W - 18 } else { MENU_W - 8 };
         for (slot, (idx, row)) in rows
             .iter()
             .enumerate()
@@ -1130,7 +1576,7 @@ unsafe fn paint_menu(hdc: *mut c_void) {
                 let r = Rect {
                     left: 8,
                     top: y0,
-                    right: MENU_W - 8,
+                    right: row_right,
                     bottom: y1,
                 };
                 FillRect(mem_dc, &r, sel_brush);
@@ -1143,23 +1589,59 @@ unsafe fn paint_menu(hdc: *mut c_void) {
                 &row.label,
                 16,
                 y0,
-                MENU_W - 145,
+                row_right - 145,
                 y1,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
             if !selected {
-                SetTextColor(mem_dc, rgb(125, 210, 230));
+                SetTextColor(mem_dc, value_col(&row.value));
             }
             draw_text_rect(
                 mem_dc,
                 &row.value,
-                MENU_W - 150,
+                row_right - 150,
                 y0,
-                MENU_W - 16,
+                row_right - 8,
                 y1,
                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
         }
+
+        // Scrollbar
+        if needs_scroll {
+            let track_t = top_y;
+            let track_b = top_y + max_vis as i32 * row_h - 2;
+            fill(mem_dc, MENU_W - 12, track_t, MENU_W - 8, track_b, rgb(38, 44, 62));
+            let span = (track_b - track_t) as f32;
+            let thumb_h = (span * max_vis as f32 / rows.len() as f32).max(18.0) as i32;
+            let max_scroll = (rows.len() - max_vis) as f32;
+            let thumb_t = track_t + ((span - thumb_h as f32) * scroll as f32 / max_scroll) as i32;
+            fill(mem_dc, MENU_W - 12, thumb_t, MENU_W - 8, thumb_t + thumb_h, rgb(0, 175, 208));
+        }
+
+        // Help line for the selected row + position counter
+        let help_t = top_y + max_vis as i32 * row_h + 2;
+        SelectObject(mem_dc, font_small);
+        SetTextColor(mem_dc, rgb(150, 160, 182));
+        draw_text_rect(
+            mem_dc,
+            row_help(page, cursor),
+            16,
+            help_t,
+            MENU_W - 60,
+            help_t + 30,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        SetTextColor(mem_dc, rgb(100, 110, 130));
+        draw_text_rect(
+            mem_dc,
+            &format!("{}/{}", cursor + 1, rows.len()),
+            MENU_W - 60,
+            help_t,
+            MENU_W - 14,
+            help_t + 30,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+        );
 
         // Toast + Footer
         let toast_r = Rect {
@@ -1177,7 +1659,7 @@ unsafe fn paint_menu(hdc: *mut c_void) {
         let toast_msg = if toast_active && !snap.toast.is_empty() {
             snap.toast.as_str()
         } else {
-            "F6: Send $1k | F7: Personal Car | F8: Status Log"
+            "F6 Send $1k | F7 Car | F8 Log | F9 Debug Panel"
         };
         SetTextColor(mem_dc, rgb(255, 215, 110));
         draw_text_rect(
@@ -1244,7 +1726,8 @@ unsafe fn draw_text_rect(
         right,
         bottom,
     };
-    DrawTextW(hdc, w.as_ptr(), (w.len() - 1) as i32, &mut r, flags);
+    // DT_NOPREFIX: draw "&" literally instead of as a keyboard-shortcut underline.
+    DrawTextW(hdc, w.as_ptr(), (w.len() - 1) as i32, &mut r, flags | DT_NOPREFIX);
 }
 
 fn run_overlay_loop() {
@@ -1316,13 +1799,15 @@ fn run_overlay_loop() {
     }
 
     let mut f5_down = false;
+    let mut f9_down = false;
+    let mut last_compact_h: i32 = 0;
     let mut up_down = false;
     let mut dn_down = false;
     let mut lt_down = false;
     let mut rt_down = false;
     let mut ok_down = false;
     let mut bk_down = false;
-    let mut last_mode: u8 = 0; // 0=hidden, 1=hud badge, 2=full menu
+    let mut last_mode: u8 = 0; // 0=hidden, 1=hud badge and/or debug panel, 2=full menu
     let mut last_pos_check = Instant::now()
         .checked_sub(Duration::from_secs(1))
         .unwrap_or_else(Instant::now);
@@ -1340,12 +1825,16 @@ fn run_overlay_loop() {
 
         let mut dirty = false;
         let f5 = win32::is_key_pressed_edge(win32::VK_F5, &mut f5_down);
+        let f9 = win32::is_key_pressed_edge(win32::VK_F9, &mut f9_down);
 
-        let (menu_visible, hud_enabled) = if let Ok(mut g) = UI_STATE.lock() {
+        let (menu_visible, compact_h) = if let Ok(mut g) = UI_STATE.lock() {
             if let Some(st) = g.as_mut() {
                 if f5 {
                     st.visible = !st.visible;
                     dirty = true;
+                }
+                if f9 {
+                    st.commands.push(MenuCommand::ToggleDebugPanel);
                 }
                 if st.visible {
                     let up = win32::is_key_down(win32::VK_UP) || win32::is_key_down(win32::VK_NUMPAD8);
@@ -1386,14 +1875,15 @@ fn run_overlay_loop() {
                     ok_down = ok;
                     bk_down = bk;
                 }
-                (st.visible, st.snap.show_hud_badge)
+                (st.visible, compact_height(st.snap.show_hud_badge, st.snap.show_debug_panel))
             } else {
-                (false, false)
+                (false, 0)
             }
         } else {
-            (false, false)
+            (false, 0)
         };
 
+        let hud_enabled = compact_h > 0;
         let game_rect = if menu_visible || hud_enabled {
             if last_mode == 0 || last_pos_check.elapsed() >= Duration::from_millis(250) {
                 last_pos_check = Instant::now();
@@ -1430,7 +1920,7 @@ fn run_overlay_loop() {
                         .unwrap_or((24, 48));
                     unsafe {
                         SetLayeredWindowAttributes(hwnd, 0, 214, LWA_ALPHA);
-                        SetWindowPos(hwnd, HWND_TOPMOST, x, y, HUD_W, HUD_H, SWP_NOACTIVATE);
+                        SetWindowPos(hwnd, HWND_TOPMOST, x, y, HUD_W, compact_h, SWP_NOACTIVATE);
                         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                     }
                     dirty = true;
@@ -1448,6 +1938,20 @@ fn run_overlay_loop() {
                     dirty = true;
                 }
             }
+        } else if desired_mode == 1 && compact_h != last_compact_h {
+            // Debug panel or badge toggled while the menu is closed: resize in place.
+            unsafe {
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    HUD_W,
+                    compact_h,
+                    SWP_NOMOVE | SWP_NOACTIVATE,
+                );
+            }
+            dirty = true;
         } else if desired_mode != 0 {
             if let Some(gr) = game_rect {
                 let (x, y) = if desired_mode == 2 {
@@ -1468,6 +1972,9 @@ fn run_overlay_loop() {
                 }
             }
         }
+        if desired_mode == 1 {
+            last_compact_h = compact_h;
+        }
 
         if desired_mode != 0 {
             let interval = if desired_mode == 2 { 180 } else { 350 };
@@ -1484,5 +1991,168 @@ fn run_overlay_loop() {
 
     unsafe {
         DestroyWindow(hwnd);
+    }
+}
+
+/// Colour for a row value: green for on/active, grey for off/unavailable, red for stop.
+fn value_col(v: &str) -> u32 {
+    let u = v.to_ascii_uppercase();
+    if u.contains("STOP") {
+        rgb(240, 110, 110)
+    } else if u.contains("< ON >") || u.contains("[ACTIVE]") || u.contains("[WORN]") || u.starts_with("LIVE") || u == "ACTIVE" {
+        rgb(80, 240, 140)
+    } else if u.contains("< OFF >") || u == "OFF" || u == "OFFLINE" || u == "---" || u == "HOST ONLY" {
+        rgb(110, 118, 135)
+    } else {
+        rgb(125, 210, 230)
+    }
+}
+
+#[cfg(test)]
+mod preview {
+    //! Renders the overlay into off-screen bitmaps so the layout can be checked without the game:
+    //! `set COOP_OVERLAY_PREVIEW_DIR=...` then `cargo test -p coop-mod -- --ignored overlay_preview`.
+    use super::*;
+
+    #[repr(C)]
+    struct BitmapInfoHeader {
+        size: u32,
+        width: i32,
+        height: i32,
+        planes: u16,
+        bit_count: u16,
+        compression: u32,
+        size_image: u32,
+        x_ppm: i32,
+        y_ppm: i32,
+        clr_used: u32,
+        clr_important: u32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetDC(hwnd: *mut c_void) -> *mut c_void;
+        fn ReleaseDC(hwnd: *mut c_void, hdc: *mut c_void) -> i32;
+    }
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn GetDIBits(
+            hdc: *mut c_void,
+            hbm: *mut c_void,
+            start: u32,
+            lines: u32,
+            bits: *mut u8,
+            bmi: *mut BitmapInfoHeader,
+            usage: u32,
+        ) -> i32;
+    }
+
+    unsafe fn render(path: &std::path::Path, w: i32, h: i32, paint: impl Fn(*mut c_void)) {
+        let screen = GetDC(ptr::null_mut());
+        let dc = CreateCompatibleDC(screen);
+        let bmp = CreateCompatibleBitmap(screen, w, h);
+        let old = SelectObject(dc, bmp);
+        paint(dc);
+        SelectObject(dc, old);
+        let mut hdr = BitmapInfoHeader {
+            size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+            width: w,
+            height: h,
+            planes: 1,
+            bit_count: 32,
+            compression: 0,
+            size_image: 0,
+            x_ppm: 0,
+            y_ppm: 0,
+            clr_used: 0,
+            clr_important: 0,
+        };
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        GetDIBits(dc, bmp, 0, h as u32, px.as_mut_ptr(), &mut hdr, 0);
+        DeleteObject(bmp);
+        DeleteDC(dc);
+        ReleaseDC(ptr::null_mut(), screen);
+
+        let mut f = Vec::new();
+        let file_size = 14 + 40 + px.len() as u32;
+        f.extend_from_slice(b"BM");
+        f.extend_from_slice(&file_size.to_le_bytes());
+        f.extend_from_slice(&0u32.to_le_bytes());
+        f.extend_from_slice(&54u32.to_le_bytes());
+        f.extend_from_slice(&40u32.to_le_bytes());
+        f.extend_from_slice(&w.to_le_bytes());
+        f.extend_from_slice(&h.to_le_bytes());
+        f.extend_from_slice(&1u16.to_le_bytes());
+        f.extend_from_slice(&32u16.to_le_bytes());
+        f.extend_from_slice(&[0u8; 24]);
+        f.extend_from_slice(&px);
+        std::fs::write(path, f).unwrap();
+    }
+
+    fn set_state(page: Page, cursor: usize) {
+        let mut net = NetDebug {
+            jitter_ms: 4.2,
+            delay_ms: 52,
+            peer_send_ms: 16.7,
+            ext_pct_recent: 1.3,
+            dropped_stale: 3,
+            tx_packets: 18234,
+            rx_packets: 18102,
+            rx_per_sec: 62.0,
+            ms_since_rx: Some(14),
+            p2_distance_m: Some(12.4),
+            game_fps: 58.0,
+            ping_history: Default::default(),
+        };
+        for i in 0..60 {
+            net.ping_history
+                .push_back(38.0 + ((i * 7) % 23) as f32 + if i == 41 { 120.0 } else { 0.0 });
+        }
+        let snap = MenuSnapshot {
+            engine_active: true,
+            peer_connected: true,
+            peer_name: "Showid".into(),
+            local_player_name: "Melleboi".into(),
+            role: Role::Join,
+            rtt_ms: Some(46.0),
+            show_debug_panel: true,
+            p1_wallet: 1200,
+            p1_bank: 54000,
+            toast_until: Some(Instant::now()),
+            net,
+            ..MenuSnapshot::default()
+        };
+        let mut g = UI_STATE.lock().unwrap();
+        *g = Some(MenuUiState {
+            visible: true,
+            page,
+            cursor,
+            scroll: 0,
+            npc_idx: 0,
+            veh_idx: 0,
+            loadout_idx: 0,
+            cash_idx: 1,
+            snap,
+            commands: Vec::new(),
+        });
+        g.as_mut().unwrap().clamp_cursor();
+    }
+
+    #[test]
+    #[ignore]
+    fn overlay_preview() {
+        let dir = std::path::PathBuf::from(
+            std::env::var("COOP_OVERLAY_PREVIEW_DIR").unwrap_or_else(|_| ".".into()),
+        );
+        unsafe {
+            set_state(Page::Main, 4);
+            render(&dir.join("menu-main.bmp"), MENU_W, MENU_H, |dc| paint_menu(dc));
+            set_state(Page::Network, 11);
+            render(&dir.join("menu-network.bmp"), MENU_W, MENU_H, |dc| paint_menu(dc));
+            render(&dir.join("hud-debug.bmp"), HUD_W, HUD_H + DEBUG_H, |dc| {
+                paint_hud_badge(dc, 0);
+                paint_debug_panel(dc, HUD_H);
+            });
+        }
     }
 }

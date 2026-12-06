@@ -25,6 +25,10 @@ pub struct CoopConfig {
     pub upnp: bool,
     pub auto_connect: bool,
     pub show_hud_badge: bool,
+    /// Shows the live network panel (ping, jitter, delay, P2 distance) under the HUD badge.
+    pub debug_overlay: bool,
+    /// Joiners download the host's story save before the game starts (launcher side).
+    pub sync_host_save: bool,
     pub player_name: String,
     pub log_level: LogLevel,
 }
@@ -39,6 +43,8 @@ impl Default for CoopConfig {
             upnp: true,
             auto_connect: true,
             show_hud_badge: true,
+            debug_overlay: false,
+            sync_host_save: true,
             player_name: "Host".to_string(),
             log_level: LogLevel::Info,
         }
@@ -134,6 +140,15 @@ impl CoopConfig {
                         "on" | "true" | "1" | "yes"
                     );
                 }
+                "debug_overlay" | "debug_panel" | "net_debug" => {
+                    cfg.debug_overlay = is_on(val);
+                }
+                "sync_host_save" => {
+                    cfg.sync_host_save = !matches!(
+                        val.to_ascii_lowercase().as_str(),
+                        "off" | "false" | "0" | "no"
+                    );
+                }
                 "player_name" => {
                     if !val.is_empty() {
                         cfg.player_name = sanitize_player_name(val);
@@ -160,6 +175,8 @@ impl CoopConfig {
         let upnp = if self.upnp { "on" } else { "off" };
         let auto = if self.auto_connect { "on" } else { "off" };
         let hud = if self.show_hud_badge { "on" } else { "off" };
+        let dbg = if self.debug_overlay { "on" } else { "off" };
+        let sync = if self.sync_host_save { "on" } else { "off" };
         let level = match self.log_level {
             LogLevel::Error => "error",
             LogLevel::Warn => "warn",
@@ -178,11 +195,17 @@ impl CoopConfig {
              upnp = {upnp}\r\n\
              auto_connect = {auto}\r\n\
              show_hud_badge = {hud}\r\n\
+             debug_overlay = {dbg}\r\n\
+             sync_host_save = {sync}\r\n\
              player_name = {}\r\n\
              log_level = {level}\r\n",
             self.host, self.listen_port, self.token, sanitize_player_name(&self.player_name)
         )
     }
+}
+
+fn is_on(val: &str) -> bool {
+    matches!(val.to_ascii_lowercase().as_str(), "on" | "true" | "1" | "yes")
 }
 
 fn strip_comment(line: &str) -> &str {
@@ -232,5 +255,18 @@ log_level = debug
         let cfg = CoopConfig::parse("player_name = Alex\nshow_hud_badge = off\n");
         assert_eq!(cfg.player_name, "Alex");
         assert!(!cfg.show_hud_badge);
+    }
+
+    #[test]
+    fn debug_and_host_save_keys_survive_a_rewrite() {
+        let def = CoopConfig::parse("");
+        assert!(!def.debug_overlay);
+        assert!(def.sync_host_save);
+
+        let cfg = CoopConfig::parse("debug_overlay = on\nsync_host_save = off\n");
+        assert!(cfg.debug_overlay);
+        assert!(!cfg.sync_host_save);
+        let again = CoopConfig::parse(&cfg.to_ini_string());
+        assert_eq!(again, cfg);
     }
 }

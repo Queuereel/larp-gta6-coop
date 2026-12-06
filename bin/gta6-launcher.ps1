@@ -2,6 +2,8 @@
 # - 1-click swap between Singleplayer (data\, mod dormant) and Online Co-op (data-coop\, F5 menu + Name HUD)
 # - Self-downloads official larp from GitHub (NVIDIA or AMD) AND Co-op Mod from Google Drive automatically
 # - Live 2-way integration with coop_mod.dll (real-time status, ping, invite copy/paste, live rename & controls)
+# - Update check against the author's GitHub releases, with backup + roll back
+# - Safe Start fail-safe (co-op profile with the mod switched off) and debug toggles
 param(
     [string]$Root = (Split-Path -Parent $PSScriptRoot)
 )
@@ -35,6 +37,21 @@ $gameDirFile  = Join-Path $Root 'game-dir.txt'
 $statusJson   = Join-Path $logsDir 'coop-status.json'
 $cmdFile      = Join-Path $logsDir 'coop-cmd.txt'
 $launchErrFile = Join-Path $logsDir 'last-launch-error.txt'
+$lastSessionIni = Join-Path $logsDir 'last-session.ini'
+$updatesIni   = Join-Path $Root 'launcher-updates.ini'
+$backupsDir   = Join-Path $Root 'backups'
+
+# --- Update source (the original author's GitHub releases) ---
+# This build is the author's v4.0.0 plus local changes (smoother sync, host story-save sync,
+# network debug panel, Safe Start). Installing an author release replaces those changes;
+# a backup is always made first and "Roll Back" restores it.
+$LAUNCHER_EDITION = 'v4.0.0-custom'
+$BASE_RELEASE_TAG = 'v4.0.0'
+$UPDATE_REPO      = 'marcuslennander-svg/larp-gta6-coop'
+# LARP_COOP_UPDATE_API may point at another URL or a local JSON file (used for testing).
+$updateApi = if ($env:LARP_COOP_UPDATE_API) { $env:LARP_COOP_UPDATE_API } else { "https://api.github.com/repos/$UPDATE_REPO/releases/latest" }
+# Set by GTA6-Coop-Launcher.exe so an update can replace the exe that started us.
+$launcherExe = $env:LARP_COOP_LAUNCHER_EXE
 
 New-Item -ItemType Directory -Force $binDir, $modsDir, $logsDir | Out-Null
 
@@ -65,10 +82,11 @@ function Read-SimpleIni([string]$Path) {
 }
 
 function Write-KeyValuesPreserving([string]$Path, [hashtable]$Values) {
-    $lines = if (Test-Path -LiteralPath $Path) {
-        [System.Collections.Generic.List[string]](Get-Content -LiteralPath $Path)
-    } else {
-        [System.Collections.Generic.List[string]]::new()
+    # Build the list by hand: casting Get-Content output gives a fixed-size list on PS 5.1,
+    # and .Add() for a key that is not in the file yet would throw.
+    $lines = [System.Collections.Generic.List[string]]::new()
+    if (Test-Path -LiteralPath $Path) {
+        foreach ($l in @(Get-Content -LiteralPath $Path)) { $lines.Add([string]$l) }
     }
     foreach ($k in $Values.Keys) {
         $set = "$k = $($Values[$k])"
@@ -132,6 +150,8 @@ $initRole    = Get-Val $coop 'role' 'host'
 $initName    = Sanitize-PlayerName (Get-Val $coop 'player_name' $(if ($initRole -eq 'join') { $defaultUser } else { 'Host' })) $defaultUser
 $initAuto    = Get-Val $coop 'auto_connect' $(if ($initRole -eq 'host') { 'on' } else { 'on' })
 $initHud     = Get-Val $coop 'show_hud_badge' 'on'
+$updCfg      = Read-SimpleIni $updatesIni
+$onValues    = @('on', 'true', '1', 'yes')
 
 # --- Dark Theme Palette ---
 $colBg       = [System.Drawing.Color]::FromArgb(16, 18, 26)
@@ -163,7 +183,7 @@ $form.MaximizeBox = $false
 $form.BackColor = $colBg
 $form.ForeColor = $colText
 $form.Font = $fontMain
-$form.ClientSize = New-Object System.Drawing.Size(720, 822)
+$form.ClientSize = New-Object System.Drawing.Size(720, 916)
 $form.AllowDrop = $true
 
 # --- Header Banner ---
@@ -303,8 +323,11 @@ $fpsCur = Get-Val $opt 'frame_rate' '60'
 $fpsIdx = [Array]::IndexOf($fpsMap, $fpsCur); if ($fpsIdx -lt 0) { $fpsIdx = 2 }
 $cbFps = New-Drop $cPlay 328 85 92 @('30 fps', '40 fps', '60 fps') $fpsIdx
 
-$btnPlay = New-StyledBtn $cPlay 'PLAY GAME' 500 32 172 74 $colGreen ([System.Drawing.Color]::White)
+$btnPlay = New-StyledBtn $cPlay 'PLAY GAME' 500 30 172 52 $colGreen ([System.Drawing.Color]::White)
 $btnPlay.Font = $fontPlay
+# Fail-safe: same profile, co-op mod switched off (for when the mod crashes or breaks the screen).
+$btnSafe = New-StyledBtn $cPlay 'SAFE START  (mod off)' 500 86 172 24 ([System.Drawing.Color]::FromArgb(92, 70, 28)) $colAmber
+$btnSafe.Font = $fontBold
 
 # --- CARD 2: Player Name & Online Co-op Settings ---
 $cCoop = New-Card 16 224 688 150 '2. PLAYER NAME && CO-OP SETTINGS  (Synced Live with mods\coop.ini && In-Game HUD/F5)'
@@ -366,8 +389,9 @@ $btnPack      = New-StyledBtn $cCoop 'Build Zips' 570 124 102 22 $colBtn
 # --- CARD 3: Live In-Game Co-op Companion ---
 $cLive = New-Card 16 382 688 108 '3. LIVE MULTIPLAYER COMPANION  (Real-Time Mod Telemetry && Controls)'
 
-$lblLiveConn = Add-Lbl $cLive 'GAME: Not running  —  Launch Online Co-op to see live players, ping, UPnP invite && controls.' 16 32 656 $colMuted
+$lblLiveConn = Add-Lbl $cLive 'GAME: Not running  —  Launch Online Co-op to see live players, ping, UPnP invite & controls.' 16 32 656 $colMuted
 $lblLiveConn.Font = $fontBold
+$lblLiveConn.UseMnemonic = $false  # show "&" in the live text as-is
 
 $lblLiveStats = Add-Lbl $cLive 'You: ---   |   Peer: ---' 16 54 656 $colText
 $lblLiveStats.Font = $fontSmall
@@ -414,10 +438,80 @@ $btnFixAll.Font = $fontBold
 $btnUpdLarp  = New-StyledBtn $cUpd 'Update larp (GitHub)' 262 126 200 30 $colBtn
 $btnUpdMod   = New-StyledBtn $cUpd 'Update Mod (Google Drive)' 470 126 202 30 $colBtn
 
+# --- CARD 5: Updates, Debug & Fail-safe ---
+$cDbg = New-Card 16 672 688 118 '5. UPDATES, DEBUG && FAIL-SAFE  (Author''s GitHub releases, network debug panel, roll back)'
+
+$lblUpd = Add-Lbl $cDbg "Installed: $LAUNCHER_EDITION  |  Updates: not checked yet" 16 33 440 $colText
+$lblUpd.Font = $fontBold
+$lblUpd.AutoEllipsis = $true
+$btnUpdCheck = New-StyledBtn $cDbg 'Check Now' 462 30 100 24 $colBtnLive
+$btnUpdNotes = New-StyledBtn $cDbg 'Release Page' 568 30 104 24 $colBtn
+
+$chkUpdAuto = New-Object System.Windows.Forms.CheckBox
+$chkUpdAuto.Text = 'Check on start'
+$chkUpdAuto.Location = New-Object System.Drawing.Point(16, 60)
+$chkUpdAuto.Size = New-Object System.Drawing.Size(116, 22)
+$chkUpdAuto.ForeColor = $colText
+$chkUpdAuto.Checked = ((Get-Val $updCfg 'auto_check' 'on') -in $onValues)
+$cDbg.Controls.Add($chkUpdAuto)
+
+$chkUpdAutoInstall = New-Object System.Windows.Forms.CheckBox
+$chkUpdAutoInstall.Text = 'Auto-install'
+$chkUpdAutoInstall.Location = New-Object System.Drawing.Point(134, 60)
+$chkUpdAutoInstall.Size = New-Object System.Drawing.Size(100, 22)
+$chkUpdAutoInstall.ForeColor = $colText
+$chkUpdAutoInstall.Checked = ((Get-Val $updCfg 'auto_install' 'off') -in $onValues)
+$cDbg.Controls.Add($chkUpdAutoInstall)
+
+$btnUpdInstall  = New-StyledBtn $cDbg 'Install Update' 240 58 130 24 $colCyan ([System.Drawing.Color]::FromArgb(12, 16, 24))
+$btnUpdInstall.Font = $fontBold
+$btnUpdInstall.Enabled = $false
+$btnUpdSkip     = New-StyledBtn $cDbg 'Skip Version' 376 58 100 24 $colBtn
+$btnUpdSkip.Enabled = $false
+$btnRollback    = New-StyledBtn $cDbg 'Roll Back Last Update' 482 58 190 24 $colBtn
+
+$chkDbgPanel = New-Object System.Windows.Forms.CheckBox
+$chkDbgPanel.Text = 'In-game debug panel (F9)'
+$chkDbgPanel.Location = New-Object System.Drawing.Point(16, 88)
+$chkDbgPanel.Size = New-Object System.Drawing.Size(172, 22)
+$chkDbgPanel.ForeColor = $colText
+$chkDbgPanel.Checked = ((Get-Val $coop 'debug_overlay' 'off') -in $onValues)
+$cDbg.Controls.Add($chkDbgPanel)
+
+$chkDbgLog = New-Object System.Windows.Forms.CheckBox
+$chkDbgLog.Text = 'Debug log'
+$chkDbgLog.Location = New-Object System.Drawing.Point(190, 88)
+$chkDbgLog.Size = New-Object System.Drawing.Size(84, 22)
+$chkDbgLog.ForeColor = $colText
+$chkDbgLog.Checked = ((Get-Val $coop 'log_level' 'info') -in @('debug', 'trace'))
+$cDbg.Controls.Add($chkDbgLog)
+
+$chkHostSync = New-Object System.Windows.Forms.CheckBox
+$chkHostSync.Text = 'Join: sync Host story'
+$chkHostSync.Location = New-Object System.Drawing.Point(276, 88)
+$chkHostSync.Size = New-Object System.Drawing.Size(150, 22)
+$chkHostSync.ForeColor = $colText
+$chkHostSync.Checked = ((Get-Val $coop 'sync_host_save' 'on') -notin @('off', 'false', '0', 'no'))
+$cDbg.Controls.Add($chkHostSync)
+
+$btnResync  = New-StyledBtn $cDbg 'Resync P2' 430 86 92 24 $colBtnLive
+$btnResync.Enabled = $false
+$btnModLog  = New-StyledBtn $cDbg 'Open coop-mod.log' 528 86 144 24 $colBtn
+
+$tip = New-Object System.Windows.Forms.ToolTip
+$tip.SetToolTip($btnSafe, 'Starts the selected profile with the co-op mod switched OFF. Use it if the mod crashes the game or breaks the screen.')
+$tip.SetToolTip($btnUpdInstall, 'Backs up your current mod + launcher, then installs the author''s release. Roll Back restores the backup.')
+$tip.SetToolTip($btnRollback, 'Restores the files saved before the last update (also works for Update Mod).')
+$tip.SetToolTip($chkUpdAutoInstall, 'Install new author releases automatically on start (a backup is still made).')
+$tip.SetToolTip($chkDbgPanel, 'Live ping, jitter, playback delay, guessed-ahead %, packets and Player 2 distance under the HUD badge. F9 toggles it in-game.')
+$tip.SetToolTip($chkDbgLog, 'Writes extra detail to logs\coop-mod.log (use when reporting a problem).')
+$tip.SetToolTip($chkHostSync, 'When joining, download the Host''s current story save before the game starts.')
+$tip.SetToolTip($btnResync, 'Fail-safe: clears Player 2''s buffered movement when they are stuck or rubber-banding.')
+
 # --- Live Activity Log Box ---
 $tbLog = New-Object System.Windows.Forms.TextBox
-$tbLog.Location = New-Object System.Drawing.Point(16, 672)
-$tbLog.Size = New-Object System.Drawing.Size(688, 138)
+$tbLog.Location = New-Object System.Drawing.Point(16, 798)
+$tbLog.Size = New-Object System.Drawing.Size(688, 106)
 $tbLog.Multiline = $true
 $tbLog.ReadOnly = $true
 $tbLog.ScrollBars = 'Vertical'
@@ -488,7 +582,7 @@ function Refresh-LivePanel {
         $lblLiveStats.Text = "Configured: $(Sanitize-PlayerName $tbName.Text $defaultUser)  |  Mode: $(if ($cbRole.SelectedIndex -eq 1) { 'Join' } else { 'Host' })  |  HUD Badge: $(if ($chkHud.Checked) { 'ON' } else { 'OFF' })"
         $btnLiveNet.Text = 'Connect / Host Live'
         $btnLiveTp.Text = 'Teleport to Peer'
-        foreach ($b in @($btnLiveNet, $btnLiveTp, $btnLiveCash, $btnLiveMenu, $btnLiveSave)) {
+        foreach ($b in @($btnLiveNet, $btnLiveTp, $btnLiveCash, $btnLiveMenu, $btnLiveSave, $btnResync)) {
             $b.Enabled = $false
         }
         $script:lastLoggedPeer = ''
@@ -497,12 +591,20 @@ function Refresh-LivePanel {
 
     $btnLiveNet.Enabled = $true
     $btnLiveMenu.Enabled = $true
+    $btnResync.Enabled = [bool]$st.peer_connected
+    # F9 in-game flips debug_overlay; mirror it here without writing it back.
+    if ($null -ne $st.debug_overlay -and [bool]$st.debug_overlay -ne $chkDbgPanel.Checked) {
+        $script:suppressDbgEvents = $true
+        $chkDbgPanel.Checked = [bool]$st.debug_overlay
+        $script:suppressDbgEvents = $false
+    }
     $btnLiveNet.Text = if ($st.net_active) { 'Disconnect Live' } elseif ($st.role -eq 'host') { 'Start Hosting Live' } else { 'Connect Live' }
 
     if ($st.peer_connected) {
         $rttTxt = if ($null -ne $st.rtt_ms) { "$($st.rtt_ms) ms" } else { '...' }
         $spawnTxt = if ($st.p2_ped_spawned) { 'In-World' } else { 'Spawning' }
-        $lblLiveConn.Text = "LIVE CONNECTED  |  $($st.player_name) <-> $($st.peer_name) ($rttTxt)  |  P2: $spawnTxt"
+        $netTxt = if ($st.net) { "  |  jitter $($st.net.jitter_ms) ms, delay $($st.net.delay_ms) ms, guessed $($st.net.ext_pct)%" } else { '' }
+        $lblLiveConn.Text = "LIVE  |  $($st.player_name) <-> $($st.peer_name) ($rttTxt)  |  P2: $spawnTxt$netTxt"
         $lblLiveConn.ForeColor = [System.Drawing.Color]::FromArgb(88, 236, 152)
         $btnLiveTp.Enabled = $true
         $btnLiveTp.Text = "TP to $($st.peer_name)"
@@ -583,6 +685,9 @@ function Save-AllSettings([switch]$SyncLive) {
     $upnpVal  = if ($chkUpnp.Checked) { 'on' } else { 'off' }
     $hudVal   = if ($chkHud.Checked) { 'on' } else { 'off' }
     $autoVal  = if ($chkAutoConn.Checked) { 'on' } else { 'off' }
+    $dbgVal   = if ($chkDbgPanel.Checked) { 'on' } else { 'off' }
+    $syncVal  = if ($chkHostSync.Checked) { 'on' } else { 'off' }
+    $levelVal = if ($chkDbgLog.Checked) { 'debug' } else { 'info' }
     $fpsVal   = $fpsMap[$cbFps.SelectedIndex]
     $conVal   = if ($cbConsole.SelectedIndex -eq 1) { 's' } else { 'x' }
     $modeVal  = if ($rbSp.Checked) { 'sp' } else { 'coop' }
@@ -620,10 +725,13 @@ token = $($tbToken.Text.Trim())
 upnp = $upnpVal
 auto_connect = $autoVal
 show_hud_badge = $hudVal
+debug_overlay = $dbgVal
+sync_host_save = $syncVal
 player_name = $cleanName
-log_level = info
+log_level = $levelVal
 "@
     Set-Content -LiteralPath $coopIni -Value $coopBody -Encoding ASCII
+    Save-UpdatePrefs
 
     # mod-source.ini
     $srcBody = @"
@@ -894,6 +1002,473 @@ function Download-DriveZip([string]$FileId, [string]$OutFile) {
     throw 'Google Drive did not return a valid ZIP file. Verify internet access and that the file is shared as "Anyone with the link -> Viewer"!'
 }
 
+# --- Mod pack install (shared by the Google Drive update and the GitHub release update) ---
+# Copies the files from an extracted pack into place. Returns $true if bin\gta6-launcher.ps1 changed.
+function Install-ModPackFiles([string]$extDir, [switch]$ApplyHostSaveToCoop) {
+    # Always update mods\coop_mod.dll; keep user's mods\coop.ini if it already exists
+    $dllFound = Get-ChildItem -LiteralPath $extDir -Recurse -Filter 'coop_mod.dll' | Select-Object -First 1
+    if ($dllFound) {
+        Copy-Item -LiteralPath $dllFound.FullName -Destination (Join-Path $modsDir 'coop_mod.dll') -Force
+        Log-Msg '  Installed mods\coop_mod.dll'
+    }
+    $iniFound = Get-ChildItem -LiteralPath $extDir -Recurse -Filter 'coop.ini' | Select-Object -First 1
+    if ($iniFound -and -not (Test-Path -LiteralPath $coopIni)) {
+        Copy-Item -LiteralPath $iniFound.FullName -Destination $coopIni -Force
+    }
+
+    # Install coop-bot.exe into tools\
+    $botFound = Get-ChildItem -LiteralPath $extDir -Recurse -Filter 'coop-bot.exe' | Select-Object -First 1
+    if ($botFound) {
+        New-Item -ItemType Directory -Force $toolsDir | Out-Null
+        Copy-Item -LiteralPath $botFound.FullName -Destination (Join-Path $toolsDir 'coop-bot.exe') -Force
+        Log-Msg '  Installed tools\coop-bot.exe'
+    }
+
+    # Install updated co-op scripts & launcher self-update into bin\
+    $launcherUpdated = $false
+    foreach ($psName in @('launch-coop.ps1', 'clone-save.ps1', 'cleanup-larp-folder.ps1', 'build-release-packs.ps1', 'gta6-launcher.ps1')) {
+        $f = Get-ChildItem -LiteralPath $extDir -Recurse -Filter $psName | Select-Object -First 1
+        if ($f) {
+            $dst = Join-Path $binDir $psName
+            if ($psName -eq 'gta6-launcher.ps1' -and (Test-Path -LiteralPath $dst)) {
+                $hOld = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash
+                $hNew = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash
+                if ($hOld -ne $hNew) { $launcherUpdated = $true }
+            }
+            Copy-Item -LiteralPath $f.FullName -Destination $dst -Force
+            Log-Msg "  Updated bin\$psName"
+        }
+    }
+    $cmdFound = Get-ChildItem -LiteralPath $extDir -Recurse -Filter 'Play-GTA6.cmd' | Select-Object -First 1
+    if ($cmdFound) {
+        Copy-Item -LiteralPath $cmdFound.FullName -Destination (Join-Path $Root 'Play-GTA6.cmd') -Force
+    }
+    # Install bundled Host Story Save (tools\host-save\7952987A\saves\) so Joiners share Host's story progression!
+    $hostSaveExtracted = Join-Multi @($extDir, 'host-save', '7952987A', 'saves')
+    if (Test-Path -LiteralPath $hostSaveExtracted) {
+        $toolsHostSave = Join-Multi @($toolsDir, 'host-save', '7952987A', 'saves')
+        New-Item -ItemType Directory -Force $toolsHostSave | Out-Null
+        Copy-Item -Path (Join-Path $hostSaveExtracted '*') -Destination $toolsHostSave -Recurse -Force
+        Log-Msg '  Installed bundled Host Story Save (tools\host-save\)'
+
+        $coopSavesDst = Join-Multi @($Root, 'data-coop', '7952987A', 'saves')
+        $isJoinRole = ($cbRole.SelectedIndex -eq 1)
+        # Seed an empty co-op profile; only overwrite a Joiner's saves when asked (Drive update).
+        if (-not (Test-Path -LiteralPath $coopSavesDst) -or ($ApplyHostSaveToCoop -and $isJoinRole)) {
+            New-Item -ItemType Directory -Force $coopSavesDst | Out-Null
+            Copy-Item -Path (Join-Path $toolsHostSave '*') -Destination $coopSavesDst -Recurse -Force
+            Log-Msg '  Applied Host Story Save to data-coop\ (Lucia & Host story unlocks ready!)'
+        }
+    }
+    $launcherUpdated
+}
+
+# --- Backups & roll back (fail-safe for updates) ---
+$installTracked = @(
+    'mods\coop_mod.dll', 'mods\coop.ini', 'tools\coop-bot.exe',
+    'bin\gta6-launcher.ps1', 'bin\launch-coop.ps1', 'bin\clone-save.ps1',
+    'bin\cleanup-larp-folder.ps1', 'bin\build-release-packs.ps1', 'bin\.launcher-embedded-stamp',
+    'Play-GTA6.cmd', 'launcher-updates.ini'
+)
+
+function Get-InstalledEdition {
+    Get-Val (Read-SimpleIni $updatesIni) 'installed' $LAUNCHER_EDITION
+}
+
+function Set-UpdateKeys([hashtable]$Values) {
+    Write-KeyValuesPreserving $updatesIni $Values
+    $script:updCfg = Read-SimpleIni $updatesIni
+}
+
+function Save-UpdatePrefs {
+    Set-UpdateKeys @{
+        auto_check   = $(if ($chkUpdAuto.Checked) { 'on' } else { 'off' })
+        auto_install = $(if ($chkUpdAutoInstall.Checked) { 'on' } else { 'off' })
+    }
+}
+
+function New-InstallBackup([string]$Reason) {
+    $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+    $dir = Join-Path $backupsDir "before-$Reason-$stamp"
+    New-Item -ItemType Directory -Force $dir | Out-Null
+    $files = @($installTracked | Where-Object { Test-Path -LiteralPath (Join-Path $Root $_) })
+    foreach ($rel in $files) {
+        $dst = Join-Path $dir $rel
+        New-Item -ItemType Directory -Force (Split-Path -Parent $dst) | Out-Null
+        Copy-Item -LiteralPath (Join-Path $Root $rel) -Destination $dst -Force
+    }
+    $exeNote = ''
+    if ($launcherExe -and (Test-Path -LiteralPath $launcherExe)) {
+        Copy-Item -LiteralPath $launcherExe -Destination (Join-Path $dir 'launcher.exe') -Force
+        $exeNote = $launcherExe
+    }
+    Set-Content -LiteralPath (Join-Path $dir 'backup.ini') -Encoding ASCII -Value @(
+        "reason = $Reason", "created = $(Get-Date -Format s)",
+        "edition = $(Get-InstalledEdition)", "launcher_exe = $exeNote")
+    Set-Content -LiteralPath (Join-Path $dir 'files.txt') -Value $files -Encoding ASCII
+    # RESTORE.cmd still works if a newer launcher no longer has the Roll Back button.
+    $cmd = @('@echo off', 'rem Puts back the co-op files saved in this folder. Close the game first.', 'cd /d "%~dp0"')
+    foreach ($rel in $files) { $cmd += "copy /y `"$rel`" `"..\..\$rel`" >nul" }
+    if ($exeNote) { $cmd += "copy /y `"launcher.exe`" `"$exeNote`" >nul" }
+    $cmd += @('echo Restored. Start the launcher again.', 'pause')
+    Set-Content -LiteralPath (Join-Path $dir 'RESTORE.cmd') -Value $cmd -Encoding ASCII
+
+    # Keep the 6 newest backups made by the launcher.
+    Get-ChildItem -LiteralPath $backupsDir -Directory -Filter 'before-*' |
+        Sort-Object CreationTime -Descending | Select-Object -Skip 6 |
+        ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+
+    Log-Msg "Backup saved: backups\$(Split-Path -Leaf $dir)  ($($files.Count) files)"
+    $dir
+}
+
+function Restore-LastBackup {
+    if (Get-Process -Name 'larp' -ErrorAction SilentlyContinue) {
+        throw 'Close GTA VI (larp.exe) first before rolling back.'
+    }
+    $latest = $null
+    if (Test-Path -LiteralPath $backupsDir) {
+        $latest = Get-ChildItem -LiteralPath $backupsDir -Directory -Filter 'before-*' |
+            Where-Object { $_.Name -notlike 'before-rollback-*' -and (Test-Path -LiteralPath (Join-Path $_.FullName 'files.txt')) } |
+            Sort-Object CreationTime -Descending | Select-Object -First 1
+    }
+    if (-not $latest) {
+        Log-Msg 'No update backup found yet (one is made before every update).'
+        return
+    }
+    $info = Read-SimpleIni (Join-Path $latest.FullName 'backup.ini')
+    $ans = [System.Windows.Forms.MessageBox]::Show(
+        "Restore the co-op files saved before '$($info['reason'])' on $($info['created'])?`r`n(Version then: $($info['edition']))`r`n`r`nYour current files are backed up first. Saves are not touched.",
+        'Roll Back',
+        [System.Windows.Forms.MessageBoxButtons]::YesNo)
+    if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+
+    $null = New-InstallBackup 'rollback'
+    $files = Get-Content -LiteralPath (Join-Path $latest.FullName 'files.txt')
+    foreach ($rel in $files) {
+        if (-not $rel) { continue }
+        $dst = Join-Path $Root $rel
+        New-Item -ItemType Directory -Force (Split-Path -Parent $dst) | Out-Null
+        Copy-Item -LiteralPath (Join-Path $latest.FullName $rel) -Destination $dst -Force
+    }
+    $savedExe = Join-Path $latest.FullName 'launcher.exe'
+    if ($info['launcher_exe'] -and (Test-Path -LiteralPath $savedExe)) {
+        Copy-Item -LiteralPath $savedExe -Destination $info['launcher_exe'] -Force
+    }
+    $script:updCfg = Read-SimpleIni $updatesIni
+    Log-Msg "Rolled back to the files from $($latest.Name)."
+    [System.Windows.Forms.MessageBox]::Show('Roll back done. Close and reopen the launcher.', 'Roll Back') | Out-Null
+}
+
+# --- Updates from the author's GitHub releases ---
+$script:updTask = $null
+$script:updClient = $null
+$script:updBusy = $false
+$script:updManual = $false
+$script:updRelease = $null
+
+function ConvertTo-ReleaseVersion([string]$Tag) {
+    if ($Tag -match '(\d+)\.(\d+)(?:\.(\d+))?(?:\.(\d+))?') {
+        $parts = @($Matches[1], $Matches[2], $(if ($Matches[3]) { $Matches[3] } else { '0' }), $(if ($Matches[4]) { $Matches[4] } else { '0' }))
+        return [version]($parts -join '.')
+    }
+    $null
+}
+
+function Set-UpdateLabel([string]$Text, $Color) {
+    $lblUpd.Text = $Text
+    $lblUpd.ForeColor = $Color
+}
+
+function Start-UpdateCheck([switch]$Manual) {
+    if ($script:updBusy) { return }
+    $script:updManual = [bool]$Manual
+    Set-UpdateLabel "Installed: $(Get-InstalledEdition)  |  Checking GitHub..." $colMuted
+    $btnUpdCheck.Enabled = $false
+    if ($updateApi -notmatch '^https?://') {
+        # Local JSON file (testing).
+        try { Complete-UpdateCheck (Get-Content -LiteralPath $updateApi -Raw) }
+        catch { Fail-UpdateCheck $_.Exception.Message }
+        return
+    }
+    try {
+        Add-Type -AssemblyName System.Net.Http
+        $client = New-Object System.Net.Http.HttpClient
+        $client.Timeout = [TimeSpan]::FromSeconds(15)
+        $client.DefaultRequestHeaders.UserAgent.ParseAdd('larp-coop-launcher/4')
+        $client.DefaultRequestHeaders.Accept.ParseAdd('application/vnd.github+json')
+        $script:updClient = $client
+        $script:updTask = $client.GetStringAsync($updateApi)
+        $script:updBusy = $true
+    } catch {
+        Fail-UpdateCheck $_.Exception.Message
+    }
+}
+
+# Called from the 1 s timer so the window never freezes while GitHub answers.
+function Poll-UpdateCheck {
+    if (-not $script:updBusy -or -not $script:updTask -or -not $script:updTask.IsCompleted) { return }
+    $t = $script:updTask
+    $script:updTask = $null
+    $script:updBusy = $false
+    try {
+        if ($t.IsFaulted) {
+            $e = $t.Exception.InnerException
+            while ($e.InnerException) { $e = $e.InnerException }
+            Fail-UpdateCheck $e.Message
+        } elseif ($t.IsCanceled) {
+            Fail-UpdateCheck 'GitHub did not answer in time'
+        } else {
+            Complete-UpdateCheck $t.Result
+        }
+    } catch {
+        Fail-UpdateCheck $_.Exception.Message
+    } finally {
+        if ($script:updClient) { $script:updClient.Dispose(); $script:updClient = $null }
+    }
+}
+
+function Fail-UpdateCheck([string]$Why) {
+    $btnUpdCheck.Enabled = $true
+    Set-UpdateLabel "Installed: $(Get-InstalledEdition)  |  Update check failed" $colRed
+    if ($script:updManual) { Log-Msg "Update check failed: $Why" }
+}
+
+function Complete-UpdateCheck([string]$Json) {
+    $btnUpdCheck.Enabled = $true
+    $rel = $Json | ConvertFrom-Json
+    $tag = [string]$rel.tag_name
+    if (-not $tag) { throw 'GitHub answer had no release tag.' }
+    $assets = @($rel.assets | ForEach-Object {
+        [pscustomobject]@{ Name = [string]$_.name; Size = [long]$_.size; Url = [string]$_.browser_download_url }
+    })
+    $published = try { ([datetime]$rel.published_at).ToString('yyyy-MM-dd') } catch { '' }
+    $script:updRelease = [pscustomobject]@{
+        Tag       = $tag
+        Version   = ConvertTo-ReleaseVersion $tag
+        Page      = $(if ($rel.html_url) { [string]$rel.html_url } else { "https://github.com/$UPDATE_REPO/releases" })
+        Published = $published
+        Notes     = [string]$rel.body
+        Pack      = $assets | Where-Object { $_.Name -eq 'larp-coop-mod-pack.zip' } | Select-Object -First 1
+        Exe       = $assets | Where-Object { $_.Name -eq 'GTA6-Coop-Launcher.exe' } | Select-Object -First 1
+    }
+    Set-UpdateKeys @{ last_check = (Get-Date -Format s); latest_seen = $tag }
+
+    $r = $script:updRelease
+    $installedTag = Get-InstalledEdition
+    $installedVer = ConvertTo-ReleaseVersion $installedTag
+    $newer = $r.Version -and $installedVer -and ($r.Version -gt $installedVer)
+    $skipped = ((Get-Val $script:updCfg 'skip_tag' '') -eq $tag)
+
+    if (-not $newer) {
+        Set-UpdateLabel "Installed: $installedTag  |  Up to date (latest $tag)" ([System.Drawing.Color]::FromArgb(88, 236, 152))
+        $btnUpdInstall.Enabled = $false
+        $btnUpdSkip.Enabled = $false
+        if ($script:updManual) { Log-Msg "No update: the newest author release is $tag (you have $installedTag)." }
+        return
+    }
+    if (-not $r.Pack) {
+        Set-UpdateLabel "Release $tag has no mod pack  |  see Release Page" $colAmber
+        $btnUpdInstall.Enabled = $false
+        Log-Msg "Author release $tag is out, but it has no larp-coop-mod-pack.zip to install automatically."
+        return
+    }
+    if ($skipped -and -not $script:updManual) {
+        Set-UpdateLabel "Installed: $installedTag  |  $tag skipped" $colMuted
+        $btnUpdInstall.Enabled = $true
+        return
+    }
+    Set-UpdateLabel "UPDATE AVAILABLE: $tag ($published)  |  Installed: $installedTag" $colAmber
+    $btnUpdInstall.Enabled = $true
+    $btnUpdSkip.Enabled = $true
+    Log-Msg "Update available from the author: $tag ($published). Click 'Install Update' (a backup is made first)."
+    if ($r.Notes) {
+        $first = ($r.Notes -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 3) -join ' / '
+        if ($first.Length -gt 200) { $first = $first.Substring(0, 200) + '...' }
+        Log-Msg "  Notes: $first"
+    }
+    if ($chkUpdAutoInstall.Checked -and -not $skipped) {
+        if (Get-Process -Name 'larp' -ErrorAction SilentlyContinue) {
+            Log-Msg '  Auto-install waits until GTA VI is closed.'
+        } else {
+            try { Install-ReleaseUpdate -Auto } catch { Log-Msg "Auto-install failed: $($_.Exception.Message)" }
+        }
+    }
+}
+
+function Get-ReleaseAsset($Asset, [string]$OutFile) {
+    if ($Asset.Url -notmatch '^https?://') {
+        Copy-Item -LiteralPath $Asset.Url -Destination $OutFile -Force   # local file (testing)
+    } else {
+        Invoke-WebRequest -Uri $Asset.Url -OutFile $OutFile -UseBasicParsing -Headers @{ 'User-Agent' = 'larp-coop-launcher/4' }
+    }
+    $len = (Get-Item -LiteralPath $OutFile).Length
+    if ($Asset.Size -gt 0 -and $len -ne $Asset.Size) {
+        throw "$($Asset.Name) download is incomplete ($len of $($Asset.Size) bytes)."
+    }
+    $len
+}
+
+function Test-FileMagic([string]$Path, [byte[]]$Magic) {
+    $fs = [System.IO.File]::OpenRead($Path)
+    try {
+        $buf = New-Object byte[] $Magic.Length
+        $n = $fs.Read($buf, 0, $Magic.Length)
+        if ($n -ne $Magic.Length) { return $false }
+        for ($i = 0; $i -lt $Magic.Length; $i++) { if ($buf[$i] -ne $Magic[$i]) { return $false } }
+        $true
+    } finally { $fs.Dispose() }
+}
+
+function Install-ReleaseUpdate([switch]$Auto) {
+    $r = $script:updRelease
+    if (-not $r -or -not $r.Pack) { Log-Msg 'Nothing to install - click Check Now first.'; return }
+    if (Get-Process -Name 'larp' -ErrorAction SilentlyContinue) {
+        throw 'Close GTA VI (larp.exe) first before updating.'
+    }
+    if (-not $Auto) {
+        $dl = "larp-coop-mod-pack.zip ($([Math]::Round($r.Pack.Size / 1KB)) KB)"
+        if ($r.Exe) { $dl += ", GTA6-Coop-Launcher.exe ($([Math]::Round($r.Exe.Size / 1KB)) KB)" }
+        $ans = [System.Windows.Forms.MessageBox]::Show(
+            "Install $($r.Tag) from the author's GitHub ($UPDATE_REPO)?`r`n`r`nDownloads: $dl`r`n`r`nThis REPLACES this custom build (smoother Player 2 sync, Host story-save sync, debug panel, Safe Start) with the author's version. Your saves, name and settings are kept.`r`n`r`nA backup is made first. 'Roll Back Last Update' (or RESTORE.cmd in the backups folder) brings this version back.",
+            "Install $($r.Tag)",
+            [System.Windows.Forms.MessageBoxButtons]::YesNo,
+            [System.Windows.Forms.MessageBoxIcon]::Warning)
+        if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+    }
+
+    Save-AllSettings
+    $backupDir = New-InstallBackup "update-$($r.Tag)"
+    $changed = $false
+    $tmp = Join-Path $env:TEMP ('larp-upd-' + [guid]::NewGuid().ToString('n'))
+    $zipFile = Join-Path $tmp 'larp-coop-mod-pack.zip'
+    $extDir = Join-Path $tmp 'extract'
+    New-Item -ItemType Directory -Force $tmp, $extDir | Out-Null
+    try {
+        # Download and check everything first, so a bad download never leaves a half-installed mod.
+        Log-Msg "Downloading $($r.Tag) mod pack..."
+        $len = Get-ReleaseAsset $r.Pack $zipFile
+        if (-not (Test-FileMagic $zipFile ([byte[]](0x50, 0x4B)))) { throw 'The mod pack is not a ZIP file.' }
+        Log-Msg "  Downloaded $([Math]::Round($len / 1KB, 1)) KB."
+        Expand-Archive -LiteralPath $zipFile -DestinationPath $extDir -Force
+        if (-not (Get-ChildItem -LiteralPath $extDir -Recurse -Filter 'coop_mod.dll' | Select-Object -First 1)) {
+            throw 'The mod pack has no coop_mod.dll - nothing was changed.'
+        }
+        $exeTmp = $null
+        if ($r.Exe) {
+            $exeTmp = Join-Path $tmp 'GTA6-Coop-Launcher.exe'
+            Log-Msg 'Downloading the new launcher exe...'
+            $null = Get-ReleaseAsset $r.Exe $exeTmp
+            if (-not (Test-FileMagic $exeTmp ([byte[]](0x4D, 0x5A)))) { throw 'The launcher download is not a Windows program - nothing was changed.' }
+        }
+
+        Log-Msg 'Installing...'
+        $changed = $true
+        $null = Install-ModPackFiles $extDir
+        if ($exeTmp) {
+            $exeDst = if ($launcherExe) { $launcherExe } else { Join-Path $Root 'GTA6-Coop-Launcher.exe' }
+            Copy-Item -LiteralPath $exeTmp -Destination $exeDst -Force
+            Log-Msg "  Installed $(Split-Path -Leaf $exeDst)"
+        }
+        Set-UpdateKeys @{ installed = $r.Tag; skip_tag = '' }
+        Set-UpdateLabel "Installed: $($r.Tag)  |  Updated - reopen the launcher" ([System.Drawing.Color]::FromArgb(88, 236, 152))
+        $btnUpdInstall.Enabled = $false
+        $btnUpdSkip.Enabled = $false
+        Log-Msg "SUCCESS: updated to $($r.Tag). Close and reopen the launcher."
+        [System.Windows.Forms.MessageBox]::Show("Updated to $($r.Tag).`r`nClose and reopen the launcher to use it.", 'Update installed') | Out-Null
+    } catch {
+        if (-not $changed) {
+            # Nothing was replaced, so this backup would only confuse Roll Back.
+            Remove-Item -LiteralPath $backupDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        throw
+    } finally {
+        Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    Refresh-Status
+}
+
+# --- Launch (normal or Safe Start) ---
+function Start-Game([switch]$Safe) {
+    Save-AllSettings
+    $hasValidGame = $false
+    if (Test-Path -LiteralPath $gameDirFile) {
+        $gdCheck = (Get-Content -LiteralPath $gameDirFile -TotalCount 1).Trim()
+        if ($gdCheck -and (Test-Path -LiteralPath (Join-Path $gdCheck 'game_scarlett_master.exe'))) { $hasValidGame = $true }
+    }
+    if (-not $hasValidGame) {
+        if (-not (Find-ScarlettExeAuto)) {
+            if (-not (Prompt-GameDir)) { return }
+        }
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $binDir 'larp.exe'))) {
+        Log-Msg 'bin\larp.exe missing — auto-downloading official larp release...'
+        Install-LarpFromGitHub -ForceFull
+        if (-not (Test-Path -LiteralPath (Join-Path $binDir 'larp.exe'))) { return }
+    }
+
+    $isSeriesS = ($cbConsole.SelectedIndex -eq 1)
+    if ($rbSp.Checked) {
+        $spScript = Join-Path $binDir 'launch.ps1'
+        if ((Test-Path -LiteralPath $spScript) -and -not $Safe) {
+            Log-Msg 'Launching SINGLEPLAYER (Main Save data\, co-op mod disabled)...'
+            $argStr = "-NoProfile -ExecutionPolicy Bypass -File `"$spScript`"" + $(if ($isSeriesS) { ' -SeriesS' } else { '' })
+            Start-Process powershell -ArgumentList $argStr -WorkingDirectory $Root -WindowStyle Minimized
+        } else {
+            Log-Msg $(if ($Safe) { 'SAFE START: Singleplayer (data\) with all mods switched off...' } else { 'Launching SINGLEPLAYER (Main Save data\)...' })
+            $gd = (Get-Content -LiteralPath $gameDirFile -TotalCount 1).Trim()
+            $title = Join-Path $gd 'game_scarlett_master.exe'
+            $noMods = if ($Safe) { "`$env:LARP_NO_MODS='1'; " } else { '' }
+            $cmd = "`$env:LARP_CACHE_DIR='$Root\cache'; `$env:LARP_DATA_DIR='$Root\data'; Remove-Item env:LARP_MOD_PROFILE -ErrorAction SilentlyContinue; $noMods`$env:LARP_FRAME_RATE='$($fpsMap[$cbFps.SelectedIndex])'; & '$binDir\larp.exe' run `"$title`" --execute $(if ($isSeriesS) { '--console series-s' } else { '' }) -- -skipToIIS"
+            Start-Process powershell -ArgumentList "-NoProfile -ExecutionPolicy Bypass -Command `"$cmd`"" -WorkingDirectory $Root -WindowStyle Minimized
+        }
+        return
+    }
+
+    $coopDll = Join-Path $modsDir 'coop_mod.dll'
+    $coopScript = Join-Path $binDir 'launch-coop.ps1'
+    # Safe Start does not need the mod, so never download it for a safe launch.
+    if (-not $Safe -and ((-not (Test-Path -LiteralPath $coopDll)) -or (-not (Test-Path -LiteralPath $coopScript)))) {
+        $fid = Extract-DriveFileId $tbDrive.Text
+        if ($fid) {
+            Log-Msg 'Co-op Mod missing — auto-downloading from Google Drive before launch...'
+            Install-ModFromDrive
+        } else {
+            throw 'Missing Co-op Mod and no Google Drive link is set in Section 4!'
+        }
+    }
+    if (-not (Test-Path -LiteralPath $coopScript)) {
+        throw 'Missing bin\launch-coop.ps1!'
+    }
+    $cleanName = Sanitize-PlayerName $tbName.Text $defaultUser
+    if ($Safe) {
+        Log-Msg "SAFE START: co-op profile (data-coop\) with the co-op mod switched OFF..."
+    } else {
+        Log-Msg "Launching ONLINE CO-OP as '$cleanName' (Isolated data-coop\ + Live Name HUD + F5 Menu)..."
+    }
+    $argStr = "-NoProfile -ExecutionPolicy Bypass -File `"$coopScript`" -Slot coop -PlayerName `"$cleanName`"" +
+        $(if ($isSeriesS) { ' -SeriesS' } else { '' }) + $(if ($Safe) { ' -SafeMode' } else { '' })
+    Start-Process powershell -ArgumentList $argStr -WorkingDirectory $Root -WindowStyle Minimized
+}
+
+# Tell the player about a crashed co-op session and point at Safe Start.
+function Show-LastSessionHint {
+    if (-not (Test-Path -LiteralPath $lastSessionIni)) { return }
+    $ls = Read-SimpleIni $lastSessionIni
+    if ($ls['exit_code'] -and $ls['exit_code'] -ne '0' -and $ls['safe_mode'] -ne 'on') {
+        Log-Msg "[FAIL-SAFE] The last co-op session ended with error code $($ls['exit_code']) ($($ls['ended']))."
+        Log-Msg '  If the co-op mod caused it, use SAFE START (mod off) to get into the game, then send logs\coop-mod.log.'
+        $btnSafe.BackColor = [System.Drawing.Color]::FromArgb(150, 100, 20)
+    }
+}
+
+# Writes one coop.ini key right away and pushes it to a running game.
+function Set-CoopKeyLive([string]$Key, [string]$Value) {
+    if ($script:suppressDbgEvents) { return }
+    Write-KeyValuesPreserving $coopIni @{ $Key = $Value }
+    if (Get-LiveModStatus) { [void](Send-ModCommand 'reload_config') }
+}
+
 function Install-ModFromDrive {
     Save-AllSettings
     $runningLarp = Get-Process -Name 'larp' -ErrorAction SilentlyContinue
@@ -917,60 +1492,8 @@ function Install-ModFromDrive {
         Log-Msg "Downloaded $([Math]::Round($byteLen / 1KB, 1)) KB. Installing mod files (preserving your name & coop.ini)..."
         Expand-Archive -LiteralPath $zipFile -DestinationPath $extDir -Force
 
-        # Always update mods\coop_mod.dll; keep user's mods\coop.ini if it already exists
-        $dllFound = Get-ChildItem -LiteralPath $extDir -Recurse -Filter 'coop_mod.dll' | Select-Object -First 1
-        if ($dllFound) {
-            Copy-Item -LiteralPath $dllFound.FullName -Destination (Join-Path $modsDir 'coop_mod.dll') -Force
-            Log-Msg '  Installed mods\coop_mod.dll'
-        }
-        $iniFound = Get-ChildItem -LiteralPath $extDir -Recurse -Filter 'coop.ini' | Select-Object -First 1
-        if ($iniFound -and -not (Test-Path -LiteralPath $coopIni)) {
-            Copy-Item -LiteralPath $iniFound.FullName -Destination $coopIni -Force
-        }
-
-        # Install coop-bot.exe into tools\
-        $botFound = Get-ChildItem -LiteralPath $extDir -Recurse -Filter 'coop-bot.exe' | Select-Object -First 1
-        if ($botFound) {
-            New-Item -ItemType Directory -Force $toolsDir | Out-Null
-            Copy-Item -LiteralPath $botFound.FullName -Destination (Join-Path $toolsDir 'coop-bot.exe') -Force
-            Log-Msg '  Installed tools\coop-bot.exe'
-        }
-
-        # Install updated co-op scripts & launcher self-update into bin\
-        $launcherUpdated = $false
-        foreach ($psName in @('launch-coop.ps1', 'clone-save.ps1', 'cleanup-larp-folder.ps1', 'build-release-packs.ps1', 'gta6-launcher.ps1')) {
-            $f = Get-ChildItem -LiteralPath $extDir -Recurse -Filter $psName | Select-Object -First 1
-            if ($f) {
-                $dst = Join-Path $binDir $psName
-                if ($psName -eq 'gta6-launcher.ps1' -and (Test-Path -LiteralPath $dst)) {
-                    $hOld = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash
-                    $hNew = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash
-                    if ($hOld -ne $hNew) { $launcherUpdated = $true }
-                }
-                Copy-Item -LiteralPath $f.FullName -Destination $dst -Force
-                Log-Msg "  Updated bin\$psName"
-            }
-        }
-        $cmdFound = Get-ChildItem -LiteralPath $extDir -Recurse -Filter 'Play-GTA6.cmd' | Select-Object -First 1
-        if ($cmdFound) {
-            Copy-Item -LiteralPath $cmdFound.FullName -Destination (Join-Path $Root 'Play-GTA6.cmd') -Force
-        }
-        # Install bundled Host Story Save (tools\host-save\7952987A\saves\) so Joiners share Host's story progression!
-        $hostSaveExtracted = Join-Multi @($extDir, 'host-save', '7952987A', 'saves')
-        if (Test-Path -LiteralPath $hostSaveExtracted) {
-            $toolsHostSave = Join-Multi @($toolsDir, 'host-save', '7952987A', 'saves')
-            New-Item -ItemType Directory -Force $toolsHostSave | Out-Null
-            Copy-Item -Path (Join-Path $hostSaveExtracted '*') -Destination $toolsHostSave -Recurse -Force
-            Log-Msg '  Installed bundled Host Story Save (tools\host-save\)'
-
-            $coopSavesDst = Join-Multi @($Root, 'data-coop', '7952987A', 'saves')
-            $isJoinRole = ($cbRole.SelectedIndex -eq 1)
-            if ($isJoinRole -or -not (Test-Path -LiteralPath $coopSavesDst)) {
-                New-Item -ItemType Directory -Force $coopSavesDst | Out-Null
-                Copy-Item -Path (Join-Path $toolsHostSave '*') -Destination $coopSavesDst -Recurse -Force
-                Log-Msg '  Applied Host Story Save to data-coop\ (Lucia & Host story unlocks ready!)'
-            }
-        }
+        $null = New-InstallBackup 'google-drive'
+        $launcherUpdated = Install-ModPackFiles $extDir -ApplyHostSaveToCoop
 
         Log-Msg 'SUCCESS: Co-op Mod Pack updated from Google Drive!'
         if ($launcherUpdated) {
@@ -1074,62 +1597,72 @@ $cbRole.Add_SelectedIndexChanged({
 })
 
 $btnPlay.Add_Click({
-    try {
-        Save-AllSettings
-        $hasValidGame = $false
-        if (Test-Path -LiteralPath $gameDirFile) {
-            $gdCheck = (Get-Content -LiteralPath $gameDirFile -TotalCount 1).Trim()
-            if ($gdCheck -and (Test-Path -LiteralPath (Join-Path $gdCheck 'game_scarlett_master.exe'))) { $hasValidGame = $true }
-        }
-        if (-not $hasValidGame) {
-            if (-not (Find-ScarlettExeAuto)) {
-                if (-not (Prompt-GameDir)) { return }
-            }
-        }
-        if (-not (Test-Path -LiteralPath (Join-Path $binDir 'larp.exe'))) {
-            Log-Msg 'bin\larp.exe missing — auto-downloading official larp release...'
-            Install-LarpFromGitHub -ForceFull
-            if (-not (Test-Path -LiteralPath (Join-Path $binDir 'larp.exe'))) { return }
-        }
-
-        $isSeriesS = ($cbConsole.SelectedIndex -eq 1)
-        if ($rbSp.Checked) {
-            Log-Msg 'Launching SINGLEPLAYER (Main Save data\, co-op mod disabled)...'
-            $spScript = Join-Path $binDir 'launch.ps1'
-            if (Test-Path -LiteralPath $spScript) {
-                $argStr = "-NoProfile -ExecutionPolicy Bypass -File `"$spScript`"" + $(if ($isSeriesS) { ' -SeriesS' } else { '' })
-                Start-Process powershell -ArgumentList $argStr -WorkingDirectory $Root -WindowStyle Minimized
-            } else {
-                $gd = (Get-Content -LiteralPath $gameDirFile -TotalCount 1).Trim()
-                $title = Join-Path $gd 'game_scarlett_master.exe'
-                $cmd = "`$env:LARP_CACHE_DIR='$Root\cache'; `$env:LARP_DATA_DIR='$Root\data'; Remove-Item env:LARP_MOD_PROFILE -ErrorAction SilentlyContinue; `$env:LARP_FRAME_RATE='$($fpsMap[$cbFps.SelectedIndex])'; & '$binDir\larp.exe' run `"$title`" --execute $(if ($isSeriesS) { '--console series-s' } else { '' }) -- -skipToIIS"
-                Start-Process powershell -ArgumentList "-NoProfile -ExecutionPolicy Bypass -Command `"$cmd`"" -WorkingDirectory $Root -WindowStyle Minimized
-            }
-        } else {
-            # Auto-download Co-op Mod from Google Drive if DLL or launch-coop.ps1 is missing!
-            $coopDll = Join-Path $modsDir 'coop_mod.dll'
-            $coopScript = Join-Path $binDir 'launch-coop.ps1'
-            if ((-not (Test-Path -LiteralPath $coopDll)) -or (-not (Test-Path -LiteralPath $coopScript))) {
-                $fid = Extract-DriveFileId $tbDrive.Text
-                if ($fid) {
-                    Log-Msg 'Co-op Mod missing — auto-downloading from Google Drive before launch...'
-                    Install-ModFromDrive
-                } else {
-                    throw 'Missing Co-op Mod and no Google Drive link is set in Section 4!'
-                }
-            }
-            if (-not (Test-Path -LiteralPath $coopScript)) {
-                throw 'Missing bin\launch-coop.ps1 even after download!'
-            }
-            $cleanName = Sanitize-PlayerName $tbName.Text $defaultUser
-            Log-Msg "Launching ONLINE CO-OP as '$cleanName' (Isolated data-coop\ + Live Name HUD + F5 Menu)..."
-            $argStr = "-NoProfile -ExecutionPolicy Bypass -File `"$coopScript`" -Slot coop -PlayerName `"$cleanName`"" + $(if ($isSeriesS) { ' -SeriesS' } else { '' })
-            Start-Process powershell -ArgumentList $argStr -WorkingDirectory $Root -WindowStyle Minimized
-        }
-    } catch {
+    try { Start-Game }
+    catch {
         Log-Msg "ERROR: $($_.Exception.Message)"
         [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Launch Error') | Out-Null
     }
+})
+
+$btnSafe.Add_Click({
+    try { Start-Game -Safe }
+    catch {
+        Log-Msg "ERROR: $($_.Exception.Message)"
+        [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Safe Start Error') | Out-Null
+    }
+})
+
+# --- Card 5: updates, debug & fail-safe ---
+$btnUpdCheck.Add_Click({ Start-UpdateCheck -Manual })
+
+$btnUpdNotes.Add_Click({
+    $url = if ($script:updRelease) { $script:updRelease.Page } else { "https://github.com/$UPDATE_REPO/releases" }
+    Start-Process $url
+})
+
+$btnUpdInstall.Add_Click({
+    try { Install-ReleaseUpdate }
+    catch {
+        Log-Msg "UPDATE FAILED: $($_.Exception.Message)"
+        Log-Msg '  Nothing is lost: use Roll Back Last Update if the mod no longer starts.'
+        [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, 'Update failed') | Out-Null
+    }
+})
+
+$btnUpdSkip.Add_Click({
+    if (-not $script:updRelease) { return }
+    Set-UpdateKeys @{ skip_tag = $script:updRelease.Tag }
+    $btnUpdSkip.Enabled = $false
+    Set-UpdateLabel "Installed: $(Get-InstalledEdition)  |  $($script:updRelease.Tag) skipped" $colMuted
+    Log-Msg "Skipping $($script:updRelease.Tag). 'Check Now' still shows it."
+})
+
+$btnRollback.Add_Click({
+    try { Restore-LastBackup }
+    catch { Log-Msg "ROLL BACK FAILED: $($_.Exception.Message)" }
+})
+
+$chkUpdAuto.Add_CheckedChanged({ Save-UpdatePrefs })
+$chkUpdAutoInstall.Add_CheckedChanged({ Save-UpdatePrefs })
+
+$chkDbgPanel.Add_CheckedChanged({
+    Set-CoopKeyLive 'debug_overlay' $(if ($chkDbgPanel.Checked) { 'on' } else { 'off' })
+})
+$chkDbgLog.Add_CheckedChanged({
+    Set-CoopKeyLive 'log_level' $(if ($chkDbgLog.Checked) { 'debug' } else { 'info' })
+})
+$chkHostSync.Add_CheckedChanged({
+    Set-CoopKeyLive 'sync_host_save' $(if ($chkHostSync.Checked) { 'on' } else { 'off' })
+})
+
+$btnResync.Add_Click({
+    if (Send-ModCommand 'resync_peer') { Log-Msg '[LIVE] Asked the game to resync Player 2.' }
+})
+
+$btnModLog.Add_Click({
+    $modLog = Join-Path $logsDir 'coop-mod.log'
+    if (Test-Path -LiteralPath $modLog) { Start-Process notepad.exe -ArgumentList "`"$modLog`"" }
+    else { Log-Msg 'logs\coop-mod.log does not exist yet (it appears after the first co-op launch).' }
 })
 
 $btnSaveCoop.Add_Click({
@@ -1338,12 +1871,16 @@ $btnPack.Add_Click({
 # --- Real-Time Companion Polling Timer (1 Hz) ---
 $liveTimer = New-Object System.Windows.Forms.Timer
 $liveTimer.Interval = 1000
-$liveTimer.Add_Tick({ Refresh-LivePanel })
+$liveTimer.Add_Tick({
+    Refresh-LivePanel
+    Poll-UpdateCheck
+})
 $liveTimer.Start()
 
 $form.Add_FormClosed({
     $liveTimer.Stop()
     $liveTimer.Dispose()
+    if ($script:updClient) { $script:updClient.Dispose() }
 })
 
 $form.Add_Shown({
@@ -1359,8 +1896,11 @@ $form.Add_Shown({
         try { Run-FixEverything -QuietNoPrompt }
         catch { Log-Msg "Auto-setup note: $($_.Exception.Message)" }
     }
+    Show-LastSessionHint
+    if ($chkUpdAuto.Checked) { Start-UpdateCheck }
 })
 
+$script:suppressDbgEvents = $false
 Refresh-Status
 Refresh-LivePanel
 Log-Msg "Launcher ready. Detected $gpuVendor ($gpuName) | Player: $initName."

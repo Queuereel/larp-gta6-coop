@@ -4,16 +4,17 @@ mod logger;
 mod natives;
 mod overlay;
 mod profile;
+mod remote;
 mod spawner;
 mod wardrobe;
 mod win32;
 
 use coop_proto::config::{sanitize_player_name, CoopConfig, LogLevel, Role};
 use coop_proto::hash::char_display_name;
-use coop_proto::jitter::{JitterBuffer, VehicleJitterBuffer};
 use coop_proto::packet::{
-    OutfitSync, Packet, PeerSaveRestore, ProfileSync, VehicleState, WorldState,
+    OutfitSync, Packet, PeerSaveRestore, PlayerState, ProfileSync, VehicleState, WorldState,
 };
+use coop_proto::savesync::{self, SaveServer};
 use coop_proto::upnp::{self, MappingGuardInfo};
 use coop_proto::{is_transient_udp_error, PROTOCOL_VERSION};
 use engine::SHARED;
@@ -21,6 +22,7 @@ use game::GameImageDetector;
 use logger::Logger;
 use overlay::MenuCommand;
 use profile::HostPeerStore;
+use remote::{RemotePlayerBuf, RemoteVehicleBuf};
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
@@ -206,8 +208,8 @@ fn stop_transport(
     peer: &mut Option<PeerConnection>,
     peer_store: &HostPeerStore,
     role: Role,
-    jitter: &mut JitterBuffer,
-    veh_jitter: &mut VehicleJitterBuffer,
+    jitter: &mut RemotePlayerBuf,
+    veh_jitter: &mut RemoteVehicleBuf,
     log: &mut Logger,
 ) {
     if let Some(ref p) = peer {
@@ -275,6 +277,8 @@ fn run_worker() {
         .map(PathBuf::from)
         .unwrap_or_else(|_| root_dir.join(format!("data-{}", profile_slot)));
     let peer_store = HostPeerStore::new(&data_dir);
+    // Host: serves its current story save so joiners' launchers can start from it.
+    let mut save_server = SaveServer::new(savesync::saves_dir(&data_dir));
 
     let ini_path = mods_dir.join("coop.ini");
     let status_json_path = root_dir.join("logs").join("coop-status.json");
@@ -315,13 +319,14 @@ fn run_worker() {
         "Config: role={:?}, player='{}', port={}, host='{}', upnp={}, auto_connect={}, hud_badge={}, protocol=v{}",
         cfg.role, cfg.player_name, cfg.listen_port, cfg.host, cfg.upnp, cfg.auto_connect, cfg.show_hud_badge, PROTOCOL_VERSION
     ));
-    log.info("Hotkeys: [F5] Co-op Menu | [F6] Send $1,000 | [F7] Personal Car | [F8] Log Snapshot");
+    log.info("Hotkeys: [F5] Co-op Menu | [F6] Send $1,000 | [F7] Personal Car | [F8] Log Snapshot | [F9] Network Debug Panel");
 
     // Launch native Win32 F5 overlay menu thread
     overlay::start_overlay_thread();
     overlay::update_snapshot(|ui| {
         ui.local_player_name = cfg.player_name.clone();
         ui.show_hud_badge = cfg.show_hud_badge;
+        ui.show_debug_panel = cfg.debug_overlay;
         ui.role = cfg.role;
         ui.upnp_enabled = cfg.upnp;
         ui.host_addr = cfg.host.clone();
@@ -331,8 +336,8 @@ fn run_worker() {
 
     let mut detector = GameImageDetector::new();
     let mut hook_attempted = false;
-    let mut jitter = JitterBuffer::adaptive();
-    let mut veh_jitter = VehicleJitterBuffer::adaptive();
+    let mut jitter = RemotePlayerBuf;
+    let mut veh_jitter = RemoteVehicleBuf;
     let mut peer: Option<PeerConnection> = None;
     let mut transport: Option<ActiveTransport> = if cfg.auto_connect {
         start_transport(&cfg, &mut log)
@@ -359,15 +364,21 @@ fn run_worker() {
         .unwrap_or(started);
 
     let mut state_seq: u32 = 0;
+    let mut last_state_send = started;
+    let mut last_sent_state: Option<(PlayerState, Option<VehicleState>)> = None;
     let mut ping_seq: u32 = 0;
     let mut f6_down = false;
     let mut f7_down = false;
     let mut f8_down = false;
+    // Network debug panel bookkeeping (per-second rates).
+    let mut net_dbg = overlay::NetDebug::default();
+    let mut dbg_last_sec = started;
+    let mut dbg_prev_counts: (u64, u64, u64, u64) = (0, 0, 0, 0); // interp, extrap, rx, frames
     let mut recv_buf = [0u8; 4096];
 
     while !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
         let now = Instant::now();
-        let elapsed_ms = started.elapsed().as_millis() as u64;
+        let elapsed_ms = remote::now_ms();
 
         // 1. Detect `larp-image-*.dll` and install RAGE 9 tick hook
         if detector.image.is_none()
@@ -570,6 +581,23 @@ fn run_worker() {
                         overlay::set_toast("Host saves your data automatically!");
                     }
                 }
+                MenuCommand::ToggleDebugPanel => {
+                    cfg.debug_overlay = !cfg.debug_overlay;
+                    let _ = write_ini_and_track(&ini_path, &cfg, &mut last_ini_mtime);
+                    overlay::update_snapshot(|ui| ui.show_debug_panel = cfg.debug_overlay);
+                    overlay::set_toast(format!(
+                        "Network debug panel {}",
+                        if cfg.debug_overlay { "ON" } else { "OFF" }
+                    ));
+                }
+                MenuCommand::ResyncPeer => {
+                    resync_peer(&mut jitter, &mut veh_jitter, &mut log);
+                }
+                MenuCommand::LogStatus => {
+                    log.info("--- [MENU STATUS SNAPSHOT] ---");
+                    log_status_snapshot(&mut log, &cfg, &detector, &peer, &jitter, &transport);
+                    overlay::set_toast("Status written to logs\\coop-mod.log");
+                }
                 engine_cmd => {
                     if let Ok(mut sh) = SHARED.lock() {
                         sh.engine_cmds.push(engine_cmd);
@@ -609,6 +637,28 @@ fn run_worker() {
             loop {
                 match tr.sock.recv_from(&mut recv_buf) {
                     Ok((n, src)) => match Packet::decode(&recv_buf[..n]) {
+                        Ok(pkt) if SaveServer::is_save_packet(&pkt) => {
+                            if cfg.role == Role::Host {
+                                let (reply, note) = save_server.handle(
+                                    &pkt,
+                                    &cfg.token,
+                                    match detector.detected_hash_prefix() {
+                                        "pending" => "",
+                                        h => h,
+                                    },
+                                    now,
+                                );
+                                if let Some(r) = reply {
+                                    let _ = tr.sock.send_to(&r.encode(), src);
+                                }
+                                if let Some(msg) = note {
+                                    log.info(&format!("{} [{}]", msg, src));
+                                    if msg.starts_with("Serving") {
+                                        overlay::set_toast("Sending your story save to your friend...");
+                                    }
+                                }
+                            }
+                        }
                         Ok(pkt) => handle_packet(
                             pkt,
                             src,
@@ -682,12 +732,12 @@ fn run_worker() {
             last_tick = now;
             let sampled_remote = jitter.sample(elapsed_ms);
             let sampled_veh = veh_jitter
-                .sample(elapsed_ms, jitter.jitter_ms)
+                .sample(elapsed_ms)
                 .or_else(|| peer.as_ref().and_then(|p| p.last_vehicle.clone()));
             let want_outfit_hb =
                 peer.is_some() && now.duration_since(last_outfit_heartbeat) >= Duration::from_secs(3);
 
-            let (local_p_pkt, local_v_pkt, local_clock, local_profile, outfit_to_send) =
+            let (fresh_frames, idle_p_pkt, local_clock, local_profile, outfit_to_send) =
                 if let Ok(mut sh) = SHARED.lock() {
                     sh.peer_connected = peer.is_some();
                     sh.peer_name = peer.as_ref().map(|p| p.name.clone()).unwrap_or_default();
@@ -696,13 +746,12 @@ fn run_worker() {
                     sh.remote_profile = peer.as_ref().and_then(|p| p.last_profile.clone());
                     sh.remote_outfit = peer.as_ref().and_then(|p| p.last_outfit.clone());
 
-                    state_seq = state_seq.wrapping_add(1);
-                    let lp = engine::build_local_player_packet(state_seq, elapsed_ms as u32, &sh);
-                    let lv = sh.local_vehicle.clone().map(|mut v| {
-                        v.seq = state_seq;
-                        v.tick_ms = elapsed_ms as u32;
-                        v
-                    });
+                    // Only frames the game actually captured since last tick. The old code
+                    // re-sent the last stored position every tick under a new seq/time, so
+                    // the peer saw Player 2 stop and go whenever our game ran slower than
+                    // this loop (usually: ~17 game fps vs ~30-60 sends/s).
+                    let frames = std::mem::take(&mut sh.local_frames);
+                    let idle = engine::build_local_player_packet(0, elapsed_ms as u32, &sh);
                     let outfit = if sh.local_outfit_dirty {
                         sh.local_outfit_dirty = false;
                         sh.local_outfit.clone()
@@ -711,29 +760,71 @@ fn run_worker() {
                     } else {
                         None
                     };
-                    (lp, lv, sh.local_clock, sh.local_profile.clone(), outfit)
+                    (frames, idle, sh.local_clock, sh.local_profile.clone(), outfit)
                 } else {
                     continue;
                 };
 
             if let (Some(ref tr), Some(ref mut p)) = (&transport, &mut peer) {
-                if tr
-                    .sock
-                    .send_to(&Packet::PlayerState(local_p_pkt).encode(), p.addr)
-                    .is_ok()
-                {
-                    p.tx_packets += 1;
-                }
-                if let Some(vs) = local_v_pkt {
-                    if vs.occupied || (state_seq % 20 == 0) {
-                        if tr
-                            .sock
-                            .send_to(&Packet::VehicleState(vs).encode(), p.addr)
-                            .is_ok()
-                        {
-                            p.tx_packets += 1;
+                let send_state = |p: &mut PeerConnection,
+                                  ps: &PlayerState,
+                                  vs: &Option<VehicleState>,
+                                  seq: u32| {
+                    if tr
+                        .sock
+                        .send_to(&Packet::PlayerState(ps.clone()).encode(), p.addr)
+                        .is_ok()
+                    {
+                        p.tx_packets += 1;
+                    }
+                    if let Some(v) = vs {
+                        if v.occupied || (seq % 20 == 0) {
+                            if tr
+                                .sock
+                                .send_to(&Packet::VehicleState(v.clone()).encode(), p.addr)
+                                .is_ok()
+                            {
+                                p.tx_packets += 1;
+                            }
                         }
                     }
+                };
+
+                let mut sent_state = false;
+                for f in fresh_frames {
+                    state_seq = state_seq.wrapping_add(1);
+                    let tick = f.capture_ms as u32;
+                    let mut ps = f.player;
+                    ps.seq = state_seq;
+                    ps.tick_ms = tick;
+                    let vs = f.vehicle.map(|mut v| {
+                        v.seq = state_seq;
+                        v.tick_ms = tick;
+                        v
+                    });
+                    send_state(p, &ps, &vs, state_seq);
+                    last_sent_state = Some((ps, vs));
+                    sent_state = true;
+                }
+                if !sent_state
+                    && now.duration_since(last_state_send) >= Duration::from_millis(250)
+                {
+                    // Keep-alive while our game is paused or loading. Resending the last
+                    // snapshot unchanged (same seq/time) keeps the link up without the peer
+                    // treating it as new movement.
+                    match &last_sent_state {
+                        Some((ps, vs)) => send_state(p, ps, vs, ps.seq),
+                        None => {
+                            state_seq = state_seq.wrapping_add(1);
+                            let mut ps = idle_p_pkt;
+                            ps.seq = state_seq;
+                            send_state(p, &ps, &None, state_seq);
+                        }
+                    }
+                    sent_state = true;
+                }
+                if sent_state {
+                    last_state_send = now;
                 }
                 if let Some(o) = outfit_to_send {
                     last_outfit_heartbeat = now;
@@ -814,6 +905,59 @@ fn run_worker() {
         if now.duration_since(last_ui_sync) >= Duration::from_millis(200) {
             last_ui_sync = now;
             if let Ok(sh) = SHARED.lock() {
+                // Live numbers for the network debug panel.
+                let st = jitter.stats();
+                net_dbg.jitter_ms = st.jitter_ms;
+                net_dbg.delay_ms = st.delay_ms;
+                net_dbg.peer_send_ms = st.send_interval_ms;
+                net_dbg.dropped_stale = st.dropped_stale;
+                net_dbg.tx_packets = peer.as_ref().map(|p| p.tx_packets).unwrap_or(0);
+                net_dbg.rx_packets = peer.as_ref().map(|p| p.rx_packets).unwrap_or(0);
+                net_dbg.ms_since_rx = peer
+                    .as_ref()
+                    .map(|p| now.duration_since(p.last_rx).as_millis() as u64);
+                net_dbg.p2_distance_m = match (&sh.remote_player, sh.has_live_player) {
+                    (Some(rp), true) => {
+                        let d = [
+                            rp.pos[0] - sh.local_pos[0],
+                            rp.pos[1] - sh.local_pos[1],
+                            rp.pos[2] - sh.local_pos[2],
+                        ];
+                        Some((d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt())
+                    }
+                    _ => None,
+                };
+                let sec = now.duration_since(dbg_last_sec).as_secs_f32();
+                if sec >= 1.0 {
+                    dbg_last_sec = now;
+                    let counts = (
+                        st.interpolated,
+                        st.extrapolated,
+                        net_dbg.rx_packets,
+                        sh.frames_run,
+                    );
+                    let d_int = counts.0.saturating_sub(dbg_prev_counts.0);
+                    let d_ext = counts.1.saturating_sub(dbg_prev_counts.1);
+                    net_dbg.ext_pct_recent = if d_int + d_ext > 0 {
+                        d_ext as f32 * 100.0 / (d_int + d_ext) as f32
+                    } else {
+                        0.0
+                    };
+                    net_dbg.rx_per_sec = counts.2.saturating_sub(dbg_prev_counts.2) as f32 / sec;
+                    net_dbg.game_fps = counts.3.saturating_sub(dbg_prev_counts.3) as f32 / sec;
+                    dbg_prev_counts = counts;
+                    match peer.as_ref().and_then(|p| p.rtt_ms) {
+                        Some(r) => {
+                            net_dbg.ping_history.push_back(r);
+                            while net_dbg.ping_history.len() > 60 {
+                                net_dbg.ping_history.pop_front();
+                            }
+                        }
+                        None if peer.is_none() => net_dbg.ping_history.clear(),
+                        None => {}
+                    }
+                }
+
                 let upnp_ext = transport
                     .as_ref()
                     .and_then(|t| t.upnp_mapping.as_ref())
@@ -839,6 +983,8 @@ fn run_worker() {
                     ui.role = cfg.role;
                     ui.local_player_name = cfg.player_name.clone();
                     ui.show_hud_badge = cfg.show_hud_badge;
+                    ui.show_debug_panel = cfg.debug_overlay;
+                    ui.net = net_dbg.clone();
                     ui.upnp_enabled = cfg.upnp;
                     ui.host_addr = cfg.host.clone();
                     ui.listen_port = cfg.listen_port;
@@ -912,6 +1058,9 @@ fn run_worker() {
                         "toggle_menu" => {
                             overlay::toggle_menu();
                         }
+                        "resync_peer" => {
+                            resync_peer(&mut jitter, &mut veh_jitter, &mut log);
+                        }
                         "switch_jason" => {
                             if let Ok(mut sh) = SHARED.lock() {
                                 sh.engine_cmds.push(MenuCommand::SwitchToJason);
@@ -979,7 +1128,7 @@ fn run_worker() {
         // 9c. Publish live status telemetry for the Launcher (logs\coop-status.json)
         if now.duration_since(last_status_write) >= Duration::from_millis(500) {
             last_status_write = now;
-            write_launcher_status(&status_json_path, true, &cfg, &transport, &peer, &peer_store);
+            write_launcher_status(&status_json_path, true, &cfg, &transport, &peer, &peer_store, Some(&net_dbg));
         }
 
         // 10. Periodic 5s log status while connected
@@ -1018,7 +1167,7 @@ fn run_worker() {
         &mut veh_jitter,
         &mut log,
     );
-    write_launcher_status(&status_json_path, false, &cfg, &transport, &peer, &peer_store);
+    write_launcher_status(&status_json_path, false, &cfg, &transport, &peer, &peer_store, None);
     overlay::stop_overlay();
     log.info("=== coop_mod.dll shutdown complete ===");
 }
@@ -1032,8 +1181,8 @@ fn handle_packet(
     detector: &GameImageDetector,
     peer_store: &HostPeerStore,
     peer: &mut Option<PeerConnection>,
-    jitter: &mut JitterBuffer,
-    veh_jitter: &mut VehicleJitterBuffer,
+    jitter: &mut RemotePlayerBuf,
+    veh_jitter: &mut RemoteVehicleBuf,
     log: &mut Logger,
     started: Instant,
     elapsed_ms: u64,
@@ -1391,6 +1540,12 @@ fn handle_packet(
                 }
             }
         }
+        // Save-sync requests are answered in the receive loop; a game never receives
+        // SaveInfo/SaveChunk (only the joiner's launcher does).
+        Packet::SaveRequest { .. }
+        | Packet::SaveInfo { .. }
+        | Packet::SaveChunkRequest { .. }
+        | Packet::SaveChunk { .. } => {}
     }
 }
 
@@ -1461,8 +1616,8 @@ fn reload_config_live(
     transport: &mut Option<ActiveTransport>,
     peer: &mut Option<PeerConnection>,
     peer_store: &HostPeerStore,
-    jitter: &mut JitterBuffer,
-    veh_jitter: &mut VehicleJitterBuffer,
+    jitter: &mut RemotePlayerBuf,
+    veh_jitter: &mut RemoteVehicleBuf,
     log: &mut Logger,
 ) {
     *last_ini_mtime = file_mtime(ini_path);
@@ -1480,6 +1635,8 @@ fn reload_config_live(
 
     log.set_level(new_cfg.log_level);
     cfg.show_hud_badge = new_cfg.show_hud_badge;
+    cfg.debug_overlay = new_cfg.debug_overlay;
+    cfg.sync_host_save = new_cfg.sync_host_save;
     cfg.auto_connect = new_cfg.auto_connect;
     cfg.log_level = new_cfg.log_level;
 
@@ -1533,6 +1690,15 @@ fn reload_config_live(
     }
 }
 
+/// Fail-safe: drop Player 2's buffered movement so the next packets start a clean timeline.
+/// Fixes a P2 that is stuck, sliding or rubber-banding after a hitch or clock jump.
+fn resync_peer(jitter: &mut RemotePlayerBuf, veh_jitter: &mut RemoteVehicleBuf, log: &mut Logger) {
+    jitter.clear();
+    veh_jitter.clear();
+    log.info("Resync: cleared Player 2 playback buffers");
+    overlay::set_toast("Player 2 resynced");
+}
+
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     for ch in s.chars() {
@@ -1556,6 +1722,7 @@ fn write_launcher_status(
     transport: &Option<ActiveTransport>,
     peer: &Option<PeerConnection>,
     peer_store: &HostPeerStore,
+    net: Option<&overlay::NetDebug>,
 ) {
     let pid = unsafe { win32::GetCurrentProcessId() };
     let now_ms = SystemTime::now()
@@ -1608,6 +1775,21 @@ fn write_launcher_status(
             ("Loading", 0, 0, String::new(), false, false, 0)
         };
     let toast = overlay::current_toast();
+    let net_json = match net.filter(|_| peer_connected) {
+        Some(n) => format!(
+            "{{ \"jitter_ms\": {:.1}, \"delay_ms\": {}, \"peer_send_ms\": {:.0}, \"ext_pct\": {:.1}, \"stale\": {}, \"rx_per_sec\": {:.0}, \"p2_distance_m\": {} }}",
+            n.jitter_ms,
+            n.delay_ms,
+            n.peer_send_ms,
+            n.ext_pct_recent,
+            n.dropped_stale,
+            n.rx_per_sec,
+            n.p2_distance_m
+                .map(|d| format!("{:.1}", d))
+                .unwrap_or_else(|| "null".to_string())
+        ),
+        None => "null".to_string(),
+    };
 
     let json = format!(
         "{{\r\n\
@@ -1640,6 +1822,9 @@ fn write_launcher_status(
          \x20 \"p2_veh_spawned\": {},\r\n\
          \x20 \"p2_saved_on_host\": {},\r\n\
          \x20 \"natives_bound\": {},\r\n\
+         \x20 \"debug_overlay\": {},\r\n\
+         \x20 \"sync_host_save\": {},\r\n\
+         \x20 \"net\": {},\r\n\
          \x20 \"toast\": \"{}\"\r\n\
          }}\r\n",
         running,
@@ -1671,6 +1856,9 @@ fn write_launcher_status(
         p2_veh,
         p2_saved,
         natives_bound,
+        cfg.debug_overlay,
+        cfg.sync_host_save,
+        net_json,
         json_escape(&toast),
     );
 
@@ -1690,7 +1878,7 @@ fn log_status_snapshot(
     cfg: &CoopConfig,
     detector: &GameImageDetector,
     peer: &Option<PeerConnection>,
-    jitter: &JitterBuffer,
+    jitter: &RemotePlayerBuf,
     transport: &Option<ActiveTransport>,
 ) {
     let sh = SHARED.lock().ok();
@@ -1742,13 +1930,24 @@ fn log_status_snapshot(
                 .rtt_ms
                 .map(|r| format!("{:.2}ms", r))
                 .unwrap_or_else(|| "...".to_string());
+            let st = jitter.stats();
+            let blended = st.interpolated + st.extrapolated;
+            let ext_pct = if blended > 0 {
+                st.extrapolated as f64 * 100.0 / blended as f64
+            } else {
+                0.0
+            };
             log.info(&format!(
-                "STATUS [CONNECTED '{}' {} hash={}] rtt={} jit={:.1}ms tx={} rx={} | P1=[{} | {}] | P2=[{} | wallet=${} bank=${}] | engine=[{} {}] | upnp=[{}]",
+                "STATUS [CONNECTED '{}' {} hash={}] rtt={} jit={:.1}ms delay={}ms peer_send={:.0}ms ext={:.1}% stale={} tx={} rx={} | P1=[{} | {}] | P2=[{} | wallet=${} bank=${}] | engine=[{} {}] | upnp=[{}]",
                 p.name,
                 p.addr,
                 p.game_hash,
                 rtt,
-                jitter.jitter_ms,
+                st.jitter_ms,
+                st.delay_ms,
+                st.send_interval_ms,
+                ext_pct,
+                st.dropped_stale,
                 p.tx_packets,
                 p.rx_packets,
                 p1_s,

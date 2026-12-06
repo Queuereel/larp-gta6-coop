@@ -2,6 +2,7 @@ pub mod config;
 pub mod hash;
 pub mod jitter;
 pub mod packet;
+pub mod savesync;
 pub mod upnp;
 
 /// First 16 hex chars of GTA VI Xbox Series v1.0.2.1 (`game_scarlett_master.exe`) SHA-256.

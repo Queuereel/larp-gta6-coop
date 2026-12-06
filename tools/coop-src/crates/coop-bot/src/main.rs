@@ -36,6 +36,8 @@ fn main() {
         "--ping" => cmd_ping(&args[1..]),
         "--bot" => cmd_bot(&args[1..]),
         "--serve-echo" => cmd_serve_echo(&args[1..]),
+        "--fetch-host-save" => cmd_fetch_host_save(&args[1..]),
+        "--serve-save" => cmd_serve_save(&args[1..]),
         other => {
             eprintln!("Unknown command: {}", other);
             print_usage();
@@ -58,7 +60,10 @@ fn print_usage() {
          \x20              [--mode showcase|follow|orbit|walk|drive]\n\
          \x20              [--ped <model>] [--car <model>] [--name BotP2]\n\
          \x20              [--latency <ms>] [--jitter <ms>] [--loss <pct>]\n\
-         \x20 coop-bot.exe --serve-echo [--port 27960] [--token coop-dev-1234] [--upnp]\n"
+         \x20 coop-bot.exe --serve-echo [--port 27960] [--token coop-dev-1234] [--upnp]\n\
+         \x20 coop-bot.exe --fetch-host-save --target <IP:PORT> --data-dir <data-coop>\n\
+         \x20              [--token T] [--backup-dir DIR] [--keep-backups 5] [--wait 90]\n\
+         \x20 coop-bot.exe --serve-save --data-dir <data-coop> [--port 27960] [--token T]\n"
     );
 }
 
@@ -1135,5 +1140,137 @@ fn cmd_serve_echo(args: &[String]) -> i32 {
             }
         }
         std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Joiner launcher step: download the Host's current story save and install it into the
+/// co-op profile before the game starts.
+/// Exit codes: 0 ok, 2 usage, 3 host did not answer, 4 host refused, 5 download failed,
+/// 6 could not install.
+fn cmd_fetch_host_save(args: &[String]) -> i32 {
+    let Some(target_s) = get_opt(args, "--target") else {
+        eprintln!("--fetch-host-save needs --target <HOST_IP:PORT>");
+        return 2;
+    };
+    let Some(data_dir) = get_opt(args, "--data-dir").map(std::path::PathBuf::from) else {
+        eprintln!("--fetch-host-save needs --data-dir <path to data-coop>");
+        return 2;
+    };
+    let token = get_opt(args, "--token").unwrap_or_else(|| "coop-dev-1234".to_string());
+    let backup_dir = get_opt(args, "--backup-dir")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| data_dir.join("..").join("backups"));
+    let keep: usize = get_opt(args, "--keep-backups")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5);
+    let wait_secs: u64 = get_opt(args, "--wait")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(90);
+
+    let target = match target_s.to_socket_addrs().ok().and_then(|mut a| a.next()) {
+        Some(a) => a,
+        None => {
+            eprintln!("Could not resolve Host address '{}'", target_s);
+            return 3;
+        }
+    };
+    let sock = match UdpSocket::bind("0.0.0.0:0") {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Could not open a UDP socket: {}", e);
+            return 5;
+        }
+    };
+
+    println!("Asking Host {} for their story save...", target);
+    let mut on_event = |ev: coop_proto::savesync::FetchEvent| match ev {
+        coop_proto::savesync::FetchEvent::WaitingForHost { waited_secs } if waited_secs > 0 => {
+            println!(
+                "  Waiting for the Host's game ({}s / {}s) - the Host must be in-game first...",
+                waited_secs, wait_secs
+            );
+        }
+        coop_proto::savesync::FetchEvent::WaitingForHost { .. } => {}
+        coop_proto::savesync::FetchEvent::Started { total } => {
+            println!("  Host answered. Downloading {} KB...", total / 1024);
+        }
+        coop_proto::savesync::FetchEvent::Progress { received, total } => {
+            println!("  {:>3}%", (received as u64 * 100 / total.max(1) as u64));
+        }
+    };
+    let blob = match coop_proto::savesync::fetch_host_save(
+        &sock,
+        target,
+        &token,
+        EXPECTED_GAME_HASH_PREFIX,
+        Duration::from_secs(wait_secs),
+        &mut on_event,
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("Could not get the Host's save: {}", e);
+            return match e {
+                coop_proto::savesync::FetchError::HostUnreachable => 3,
+                coop_proto::savesync::FetchError::Rejected(_) => 4,
+                _ => 5,
+            };
+        }
+    };
+
+    match coop_proto::savesync::install_host_saves(&blob, &data_dir, &backup_dir, keep) {
+        Ok(rep) => {
+            println!(
+                "Installed the Host's story save ({} files, {} KB).",
+                rep.files,
+                rep.bytes / 1024
+            );
+            if let Some(b) = rep.backup {
+                println!("Your previous co-op saves were backed up to {}", b.display());
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("Could not install the Host's save: {}", e);
+            6
+        }
+    }
+}
+
+/// Serves a story save without the game running (testing, or a Host sharing their save
+/// while their game is closed). Must not run while the Host's game uses the same port.
+fn cmd_serve_save(args: &[String]) -> i32 {
+    let Some(data_dir) = get_opt(args, "--data-dir").map(std::path::PathBuf::from) else {
+        eprintln!("--serve-save needs --data-dir <path to data-coop>");
+        return 2;
+    };
+    let port: u16 = get_opt(args, "--port")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_PORT);
+    let token = get_opt(args, "--token").unwrap_or_else(|| "coop-dev-1234".to_string());
+    let bind = get_opt(args, "--bind").unwrap_or_else(|| "0.0.0.0".to_string());
+    let sock = match UdpSocket::bind(format!("{}:{}", bind, port)) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("Could not bind UDP {}:{} ({}). Is the game already hosting on it?", bind, port, e);
+            return 3;
+        }
+    };
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
+    let saves = coop_proto::savesync::saves_dir(&data_dir);
+    println!("Serving story save from {} on UDP {}:{} (Ctrl+C to stop)", saves.display(), bind, port);
+    let mut srv = coop_proto::savesync::SaveServer::new(saves);
+    let mut buf = [0u8; 2048];
+    loop {
+        if let Ok((n, src)) = sock.recv_from(&mut buf) {
+            if let Ok(pkt) = Packet::decode(&buf[..n]) {
+                let (reply, note) = srv.handle(&pkt, &token, EXPECTED_GAME_HASH_PREFIX, Instant::now());
+                if let Some(r) = reply {
+                    let _ = sock.send_to(&r.encode(), src);
+                }
+                if let Some(msg) = note {
+                    println!("{} [{}]", msg, src);
+                }
+            }
+        }
     }
 }

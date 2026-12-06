@@ -167,7 +167,35 @@ pub enum Packet {
     NameUpdate {
         player_name: String,
     },
+    /// Joiner's launcher asks the Host's running game for its current story save.
+    SaveRequest {
+        protocol: u8,
+        game_hash: String,
+        token: String,
+    },
+    /// Host's answer: the save snapshot to download (or why not).
+    SaveInfo {
+        accepted: bool,
+        snapshot_id: u64,
+        total_len: u32,
+        blob_hash: u64,
+        reason: String,
+    },
+    /// Ask for one chunk of a snapshot, starting at `offset`.
+    SaveChunkRequest {
+        snapshot_id: u64,
+        offset: u32,
+    },
+    /// One chunk of save data (at most `MAX_SAVE_CHUNK` bytes).
+    SaveChunk {
+        snapshot_id: u64,
+        offset: u32,
+        data: Vec<u8>,
+    },
 }
+
+/// Save chunk payload size: keeps every datagram well under a 1400-byte path MTU.
+pub const MAX_SAVE_CHUNK: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecodeError {
@@ -329,6 +357,50 @@ impl Packet {
                 buf.push(14);
                 write_str(&mut buf, player_name);
             }
+            Packet::SaveRequest {
+                protocol,
+                game_hash,
+                token,
+            } => {
+                buf.push(15);
+                buf.push(*protocol);
+                write_str(&mut buf, game_hash);
+                write_str(&mut buf, token);
+            }
+            Packet::SaveInfo {
+                accepted,
+                snapshot_id,
+                total_len,
+                blob_hash,
+                reason,
+            } => {
+                buf.push(16);
+                buf.push(u8::from(*accepted));
+                buf.extend_from_slice(&snapshot_id.to_le_bytes());
+                buf.extend_from_slice(&total_len.to_le_bytes());
+                buf.extend_from_slice(&blob_hash.to_le_bytes());
+                write_str(&mut buf, reason);
+            }
+            Packet::SaveChunkRequest {
+                snapshot_id,
+                offset,
+            } => {
+                buf.push(17);
+                buf.extend_from_slice(&snapshot_id.to_le_bytes());
+                buf.extend_from_slice(&offset.to_le_bytes());
+            }
+            Packet::SaveChunk {
+                snapshot_id,
+                offset,
+                data,
+            } => {
+                buf.push(18);
+                buf.extend_from_slice(&snapshot_id.to_le_bytes());
+                buf.extend_from_slice(&offset.to_le_bytes());
+                let n = data.len().min(MAX_SAVE_CHUNK);
+                buf.extend_from_slice(&(n as u16).to_le_bytes());
+                buf.extend_from_slice(&data[..n]);
+            }
         }
         buf
     }
@@ -445,6 +517,35 @@ impl Packet {
             14 => Ok(Packet::NameUpdate {
                 player_name: r.read_str()?,
             }),
+            15 => Ok(Packet::SaveRequest {
+                protocol: r.read_u8()?,
+                game_hash: r.read_str()?,
+                token: r.read_str()?,
+            }),
+            16 => Ok(Packet::SaveInfo {
+                accepted: r.read_u8()? != 0,
+                snapshot_id: r.read_u64()?,
+                total_len: r.read_u32()?,
+                blob_hash: r.read_u64()?,
+                reason: r.read_str()?,
+            }),
+            17 => Ok(Packet::SaveChunkRequest {
+                snapshot_id: r.read_u64()?,
+                offset: r.read_u32()?,
+            }),
+            18 => {
+                let snapshot_id = r.read_u64()?;
+                let offset = r.read_u32()?;
+                let n = r.read_u16()? as usize;
+                if n > MAX_SAVE_CHUNK {
+                    return Err(DecodeError::TooManyItems(n));
+                }
+                Ok(Packet::SaveChunk {
+                    snapshot_id,
+                    offset,
+                    data: r.take(n)?.to_vec(),
+                })
+            }
             other => Err(DecodeError::UnknownKind(other)),
         }
     }
@@ -583,6 +684,22 @@ mod tests {
             Packet::NameUpdate {
                 player_name: "ViceBoss".to_string(),
             },
+            Packet::SaveRequest {
+                protocol: 3,
+                game_hash: "b99f876b74d4a77f".to_string(),
+                token: "coop-dev-1234".to_string(),
+            },
+            Packet::SaveInfo {
+                accepted: true,
+                snapshot_id: 0xDEAD_BEEF_0123_4567,
+                total_len: 1_300_000,
+                blob_hash: 42,
+                reason: "ok".to_string(),
+            },
+            Packet::SaveChunkRequest {
+                snapshot_id: 7,
+                offset: 4096,
+            },
         ];
 
         for pkt in cases {
@@ -591,5 +708,28 @@ mod tests {
             let decoded = Packet::decode(&bytes).expect("decode failed");
             assert_eq!(pkt, decoded);
         }
+
+        let chunk = Packet::SaveChunk {
+            snapshot_id: 7,
+            offset: 2048,
+            data: (0..MAX_SAVE_CHUNK).map(|i| i as u8).collect(),
+        };
+        let bytes = chunk.encode();
+        assert!(bytes.len() <= 1100, "chunk datagram {} bytes", bytes.len());
+        assert_eq!(Packet::decode(&bytes).unwrap(), chunk);
+    }
+
+    #[test]
+    fn rejects_oversized_save_chunk() {
+        let mut bytes = Packet::SaveChunk {
+            snapshot_id: 1,
+            offset: 0,
+            data: vec![0; 4],
+        }
+        .encode();
+        // Claim a payload far bigger than allowed.
+        let len_at = 6 + 8 + 4;
+        bytes[len_at..len_at + 2].copy_from_slice(&5000u16.to_le_bytes());
+        assert!(Packet::decode(&bytes).is_err());
     }
 }
