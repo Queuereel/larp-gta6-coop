@@ -1,0 +1,12 @@
+[package]
+name = "coop-bot"
+version = "0.1.0"
+edition = "2021"
+description = "Standalone UPnP tester, UDP preflight ping tool, and synthetic Player 2 bot for larp co-op"
+
+[[bin]]
+name = "coop-bot"
+path = "src/main.rs"
+
+[dependencies]
+coop-proto = { path = "../coop-proto" }

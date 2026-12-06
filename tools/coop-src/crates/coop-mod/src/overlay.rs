@@ -1,0 +1,1488 @@
+use crate::win32;
+use coop_proto::config::Role;
+use coop_proto::hash::{char_display_name, NPC_PED_PRESETS, VEHICLE_PRESETS, WEAPON_LOADOUTS};
+use std::ffi::c_void;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+const MENU_W: i32 = 410;
+const MENU_H: i32 = 540;
+const HUD_W: i32 = 410;
+const HUD_H: i32 = 34;
+
+const WS_POPUP: u32 = 0x8000_0000;
+const WS_EX_TOPMOST: u32 = 0x0000_0008;
+const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
+const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+const WS_EX_LAYERED: u32 = 0x0008_0000;
+const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+const LWA_ALPHA: u32 = 0x0000_0002;
+const SW_HIDE: i32 = 0;
+const SW_SHOWNOACTIVATE: i32 = 4;
+const SWP_NOACTIVATE: u32 = 0x0010;
+const SWP_NOSIZE: u32 = 0x0001;
+const HWND_TOPMOST: *mut c_void = -1isize as *mut c_void;
+const PM_REMOVE: u32 = 0x0001;
+const WM_PAINT: u32 = 0x000F;
+const TRANSPARENT_BK: i32 = 1;
+const SRCCOPY: u32 = 0x00CC_0020;
+const DT_LEFT: u32 = 0x0000;
+const DT_RIGHT: u32 = 0x0002;
+const DT_VCENTER: u32 = 0x0004;
+const DT_SINGLELINE: u32 = 0x0020;
+const DT_END_ELLIPSIS: u32 = 0x8000;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Rect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
+struct PaintStruct {
+    hdc: *mut c_void,
+    f_erase: i32,
+    rc_paint: Rect,
+    f_restore: i32,
+    f_inc_update: i32,
+    rgb_reserved: [u8; 32],
+}
+
+#[repr(C)]
+struct Msg {
+    hwnd: *mut c_void,
+    message: u32,
+    w_param: usize,
+    l_param: isize,
+    time: u32,
+    pt_x: i32,
+    pt_y: i32,
+}
+
+#[repr(C)]
+struct WndClassExW {
+    cb_size: u32,
+    style: u32,
+    lpfn_wnd_proc: unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize,
+    cb_cls_extra: i32,
+    cb_wnd_extra: i32,
+    h_instance: *mut c_void,
+    h_icon: *mut c_void,
+    h_cursor: *mut c_void,
+    hbr_background: *mut c_void,
+    lpsz_menu_name: *const u16,
+    lpsz_class_name: *const u16,
+    h_icon_sm: *mut c_void,
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16;
+    fn CreateWindowExW(
+        dw_ex_style: u32,
+        lp_class_name: *const u16,
+        lp_window_name: *const u16,
+        dw_style: u32,
+        x: i32,
+        y: i32,
+        n_width: i32,
+        n_height: i32,
+        h_wnd_parent: *mut c_void,
+        h_menu: *mut c_void,
+        h_instance: *mut c_void,
+        lp_param: *mut c_void,
+    ) -> *mut c_void;
+    fn DestroyWindow(hwnd: *mut c_void) -> i32;
+    fn ShowWindow(hwnd: *mut c_void, n_cmd_show: i32) -> i32;
+    fn SetWindowPos(
+        hwnd: *mut c_void,
+        hwnd_insert_after: *mut c_void,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        u_flags: u32,
+    ) -> i32;
+    fn SetLayeredWindowAttributes(hwnd: *mut c_void, cr_key: u32, b_alpha: u8, dw_flags: u32) -> i32;
+    fn GetWindowRect(hwnd: *mut c_void, lp_rect: *mut Rect) -> i32;
+    fn InvalidateRect(hwnd: *mut c_void, lp_rect: *const Rect, b_erase: i32) -> i32;
+    fn BeginPaint(hwnd: *mut c_void, lp_paint: *mut PaintStruct) -> *mut c_void;
+    fn EndPaint(hwnd: *mut c_void, lp_paint: *const PaintStruct) -> i32;
+    fn PeekMessageW(
+        lp_msg: *mut Msg,
+        hwnd: *mut c_void,
+        w_msg_filter_min: u32,
+        w_msg_filter_max: u32,
+        w_remove_msg: u32,
+    ) -> i32;
+    fn TranslateMessage(lp_msg: *const Msg) -> i32;
+    fn DispatchMessageW(lp_msg: *const Msg) -> isize;
+    fn DefWindowProcW(hwnd: *mut c_void, msg: u32, w_param: usize, l_param: isize) -> isize;
+    fn EnumWindows(
+        lp_enum_func: unsafe extern "system" fn(*mut c_void, isize) -> i32,
+        l_param: isize,
+    ) -> i32;
+    fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
+    fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+    fn FillRect(hdc: *mut c_void, lprc: *const Rect, hbr: *mut c_void) -> i32;
+    fn DrawTextW(
+        hdc: *mut c_void,
+        lpch_text: *const u16,
+        cch_text: i32,
+        lprc: *mut Rect,
+        format: u32,
+    ) -> i32;
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
+    fn DeleteDC(hdc: *mut c_void) -> i32;
+    fn CreateCompatibleBitmap(hdc: *mut c_void, cx: i32, cy: i32) -> *mut c_void;
+    fn SelectObject(hdc: *mut c_void, h: *mut c_void) -> *mut c_void;
+    fn DeleteObject(ho: *mut c_void) -> i32;
+    fn BitBlt(
+        hdc: *mut c_void,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        hdc_src: *mut c_void,
+        x1: i32,
+        y1: i32,
+        rop: u32,
+    ) -> i32;
+    fn CreateSolidBrush(color: u32) -> *mut c_void;
+    fn CreateFontW(
+        c_height: i32,
+        c_width: i32,
+        c_escapement: i32,
+        c_orientation: i32,
+        c_weight: i32,
+        b_italic: u32,
+        b_underline: u32,
+        b_strike_out: u32,
+        i_char_set: u32,
+        i_out_precision: u32,
+        i_clip_precision: u32,
+        i_quality: u32,
+        i_pitch_and_family: u32,
+        psz_face_name: *const u16,
+    ) -> *mut c_void;
+    fn SetBkMode(hdc: *mut c_void, mode: i32) -> i32;
+    fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
+}
+
+const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+#[derive(Debug, Clone)]
+pub struct WardrobeMenuItem {
+    pub item_id: u32,
+    pub slot: u32,
+    pub worn: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum MenuCommand {
+    // Network / Connection
+    SetNetActive(bool),
+    SetRole(Role),
+    ToggleUpnp,
+    ToggleHudBadge,
+    PastePlayerName,
+    CopyInvite,
+    PasteInvite,
+    ReloadConfig,
+    SaveConfig,
+    SavePeerNow,
+
+    // Character & Clothes
+    SwitchToJason,
+    SwitchToLucia,
+    SwitchToNpc(usize),
+    RestoreStoryChar,
+    RefreshWardrobe,
+    ToggleWardrobeItem(usize),
+    ForceSyncClothes,
+
+    // Vehicle, Storage & Money
+    SaveCurrentVehicle,
+    SummonPersonalVehicle,
+    SelectPersonalVehicle(usize),
+    EquipWeaponLoadout(usize),
+    TeleportToPeer,
+    SendCash(i64),
+}
+
+/// Live UI view-model updated by the worker/engine threads and rendered by the overlay thread.
+#[derive(Debug, Clone)]
+pub struct MenuSnapshot {
+    pub engine_active: bool,
+    pub net_active: bool,
+    pub role: Role,
+    pub local_player_name: String,
+    pub show_hud_badge: bool,
+    pub upnp_enabled: bool,
+    pub host_addr: String,
+    pub listen_port: u16,
+    pub token: String,
+    pub upnp_external: Option<String>,
+    pub peer_connected: bool,
+    pub peer_name: String,
+    pub rtt_ms: Option<f32>,
+    pub p1_char_hash: u32,
+    pub p1_wallet: i64,
+    pub p1_bank: i64,
+    pub p1_car_name: String,
+    pub p1_loadout_idx: usize,
+    pub p2_char_hash: u32,
+    pub p2_wallet: i64,
+    pub p2_bank: i64,
+    pub p2_car_name: String,
+    pub p2_save_active: bool,
+    pub natives_bound: usize,
+    pub wardrobe_items: Vec<WardrobeMenuItem>,
+    pub toast: String,
+    pub toast_until: Option<Instant>,
+}
+
+impl Default for MenuSnapshot {
+    fn default() -> Self {
+        Self {
+            engine_active: false,
+            net_active: true,
+            role: Role::Host,
+            local_player_name: "Host".to_string(),
+            show_hud_badge: true,
+            upnp_enabled: true,
+            host_addr: "127.0.0.1:27960".to_string(),
+            listen_port: 27960,
+            token: "coop-dev-1234".to_string(),
+            upnp_external: None,
+            peer_connected: false,
+            peer_name: String::new(),
+            rtt_ms: None,
+            p1_char_hash: 0,
+            p1_wallet: 0,
+            p1_bank: 0,
+            p1_car_name: "comet7".to_string(),
+            p1_loadout_idx: 0,
+            p2_char_hash: 0,
+            p2_wallet: 0,
+            p2_bank: 0,
+            p2_car_name: String::new(),
+            p2_save_active: false,
+            natives_bound: 0,
+            wardrobe_items: Vec::new(),
+            toast: "Press F5 anytime to open Co-op Menu".to_string(),
+            toast_until: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Main,
+    Connection,
+    Character,
+    Wardrobe,
+    VehicleStorage,
+    MoneySave,
+}
+
+struct MenuUiState {
+    visible: bool,
+    page: Page,
+    cursor: usize,
+    scroll: usize,
+    npc_idx: usize,
+    veh_idx: usize,
+    loadout_idx: usize,
+    cash_idx: usize,
+    snap: MenuSnapshot,
+    commands: Vec<MenuCommand>,
+}
+
+const CASH_AMOUNTS: &[i64] = &[500, 1_000, 5_000, 10_000];
+
+static UI_STATE: Mutex<Option<MenuUiState>> = Mutex::new(None);
+static OVERLAY_STOP: AtomicBool = AtomicBool::new(false);
+
+pub fn start_overlay_thread() {
+    if let Ok(mut g) = UI_STATE.lock() {
+        if g.is_some() {
+            return;
+        }
+        *g = Some(MenuUiState {
+            visible: false,
+            page: Page::Main,
+            cursor: 0,
+            scroll: 0,
+            npc_idx: 0,
+            veh_idx: 0,
+            loadout_idx: 0,
+            cash_idx: 1, // $1,000 default
+            snap: MenuSnapshot::default(),
+            commands: Vec::new(),
+        });
+    }
+    let _ = std::thread::spawn(|| {
+        let _ = std::panic::catch_unwind(run_overlay_loop);
+    });
+}
+
+pub fn stop_overlay() {
+    OVERLAY_STOP.store(true, Ordering::Release);
+}
+
+pub fn update_snapshot<F: FnOnce(&mut MenuSnapshot)>(f: F) {
+    if let Ok(mut g) = UI_STATE.lock() {
+        if let Some(st) = g.as_mut() {
+            f(&mut st.snap);
+        }
+    }
+}
+
+pub fn set_toast(msg: impl Into<String>) {
+    update_snapshot(|s| {
+        s.toast = msg.into();
+        s.toast_until = Some(Instant::now() + Duration::from_secs(4));
+    });
+}
+
+pub fn toggle_menu() {
+    if let Ok(mut g) = UI_STATE.lock() {
+        if let Some(st) = g.as_mut() {
+            st.visible = !st.visible;
+        }
+    }
+}
+
+pub fn current_toast() -> String {
+    if let Ok(g) = UI_STATE.lock() {
+        if let Some(st) = g.as_ref() {
+            let active = st
+                .snap
+                .toast_until
+                .map(|t| Instant::now() < t)
+                .unwrap_or(false);
+            if active {
+                return st.snap.toast.clone();
+            }
+        }
+    }
+    String::new()
+}
+
+pub fn drain_commands() -> Vec<MenuCommand> {
+    if let Ok(mut g) = UI_STATE.lock() {
+        if let Some(st) = g.as_mut() {
+            return std::mem::take(&mut st.commands);
+        }
+    }
+    Vec::new()
+}
+
+struct MenuRow {
+    label: String,
+    value: String,
+}
+
+impl MenuUiState {
+    fn rows(&self) -> (&'static str, Vec<MenuRow>) {
+        let s = &self.snap;
+        match self.page {
+            Page::Main => {
+                let conn_val = if !s.net_active {
+                    "OFFLINE".to_string()
+                } else if s.peer_connected {
+                    format!("LIVE ({})", s.peer_name)
+                } else if s.role == Role::Host {
+                    "HOSTING".to_string()
+                } else {
+                    "JOINING...".to_string()
+                };
+                let char_val = char_display_name(s.p1_char_hash).to_string();
+                let money_val = format!("${}", s.p1_wallet + s.p1_bank);
+                let peer_lbl = if s.peer_connected && !s.peer_name.is_empty() {
+                    s.peer_name.as_str()
+                } else {
+                    "Player 2"
+                };
+                (
+                    "MAIN MENU",
+                    vec![
+                        MenuRow {
+                            label: "Connection & Player Name".into(),
+                            value: format!("{} >", conn_val),
+                        },
+                        MenuRow {
+                            label: "Character & Clothes (Jason / Lucia)".into(),
+                            value: format!("{} >", char_val),
+                        },
+                        MenuRow {
+                            label: "Personal Vehicle & Storage".into(),
+                            value: format!("{} >", s.p1_car_name),
+                        },
+                        MenuRow {
+                            label: "Money & Host Player 2 Save".into(),
+                            value: format!("{} >", money_val),
+                        },
+                        MenuRow {
+                            label: format!("Teleport to {}", peer_lbl),
+                            value: if s.peer_connected { "GO" } else { "---" }.into(),
+                        },
+                        MenuRow {
+                            label: if s.net_active {
+                                "Quick Disconnect"
+                            } else {
+                                "Quick Connect / Host"
+                            }
+                            .into(),
+                            value: if s.net_active { "STOP" } else { "START" }.into(),
+                        },
+                    ],
+                )
+            }
+            Page::Connection => {
+                let role_s = match s.role {
+                    Role::Host => "< Host >",
+                    Role::Join => "< Join >",
+                };
+                let upnp_s = if s.upnp_enabled { "< On >" } else { "< Off >" };
+                let hud_s = if s.show_hud_badge { "< On >" } else { "< Off >" };
+                let invite_s = s
+                    .upnp_external
+                    .clone()
+                    .unwrap_or_else(|| format!("port {}", s.listen_port));
+                (
+                    "CONNECTION & NAME",
+                    vec![
+                        MenuRow {
+                            label: if s.net_active {
+                                "Disconnect / Stop Co-op"
+                            } else if s.role == Role::Host {
+                                "Start Hosting Co-op"
+                            } else {
+                                "Connect to Host"
+                            }
+                            .into(),
+                            value: if s.net_active { "ACTIVE" } else { "OFFLINE" }.into(),
+                        },
+                        MenuRow {
+                            label: "Player Name (Enter = Paste)".into(),
+                            value: s.local_player_name.clone(),
+                        },
+                        MenuRow {
+                            label: "Mode / Role".into(),
+                            value: role_s.into(),
+                        },
+                        MenuRow {
+                            label: "UPnP Auto Port-Forward".into(),
+                            value: upnp_s.into(),
+                        },
+                        MenuRow {
+                            label: "Live Name HUD Badge".into(),
+                            value: hud_s.into(),
+                        },
+                        MenuRow {
+                            label: "Copy My Invite (IP + Token)".into(),
+                            value: invite_s,
+                        },
+                        MenuRow {
+                            label: "Paste Host Invite from Clipboard".into(),
+                            value: s.host_addr.clone(),
+                        },
+                        MenuRow {
+                            label: "Reload Settings from Launcher".into(),
+                            value: "SYNC".into(),
+                        },
+                        MenuRow {
+                            label: "Save Settings to mods\\coop.ini".into(),
+                            value: "SAVE".into(),
+                        },
+                    ],
+                )
+            }
+            Page::Character => {
+                let npc_label = NPC_PED_PRESETS
+                    .get(self.npc_idx)
+                    .map(|p| p.0)
+                    .unwrap_or("Security");
+                (
+                    "CHARACTER & CLOTHES",
+                    vec![
+                        MenuRow {
+                            label: "Switch to Jason".into(),
+                            value: if s.p1_char_hash == coop_proto::hash::CHAR_JASON {
+                                "[ACTIVE]"
+                            } else {
+                                "SELECT"
+                            }
+                            .into(),
+                        },
+                        MenuRow {
+                            label: "Switch to Lucia".into(),
+                            value: if s.p1_char_hash == coop_proto::hash::CHAR_LUCIA {
+                                "[ACTIVE]"
+                            } else {
+                                "SELECT"
+                            }
+                            .into(),
+                        },
+                        MenuRow {
+                            label: "Switch to NPC Model".into(),
+                            value: format!("< {} >", npc_label),
+                        },
+                        MenuRow {
+                            label: "Restore Story Character".into(),
+                            value: "RESTORE".into(),
+                        },
+                        MenuRow {
+                            label: "Wardrobe / Synced Clothes".into(),
+                            value: format!("{} items >", s.wardrobe_items.len()),
+                        },
+                        MenuRow {
+                            label: "Force Sync My Clothes to P2".into(),
+                            value: "SYNC".into(),
+                        },
+                    ],
+                )
+            }
+            Page::Wardrobe => {
+                let mut rows = vec![MenuRow {
+                    label: "Refresh Wardrobe Inventory".into(),
+                    value: format!("{} found", s.wardrobe_items.len()),
+                }];
+                for (i, item) in s.wardrobe_items.iter().enumerate() {
+                    rows.push(MenuRow {
+                        label: format!("Item #{:02}  0x{:08X}", i + 1, item.item_id),
+                        value: if item.worn { "[WORN]" } else { "off" }.into(),
+                    });
+                }
+                ("WARDROBE (ENTER = TOGGLE)", rows)
+            }
+            Page::VehicleStorage => {
+                let veh_label = VEHICLE_PRESETS
+                    .get(self.veh_idx)
+                    .map(|v| v.0)
+                    .unwrap_or("Comet S2");
+                let load_label = WEAPON_LOADOUTS
+                    .get(self.loadout_idx)
+                    .map(|w| w.0)
+                    .unwrap_or("Basic");
+                (
+                    "VEHICLE & STORAGE",
+                    vec![
+                        MenuRow {
+                            label: "Summon Personal Vehicle".into(),
+                            value: s.p1_car_name.clone(),
+                        },
+                        MenuRow {
+                            label: "Save Current Car as Personal".into(),
+                            value: "SAVE".into(),
+                        },
+                        MenuRow {
+                            label: "Pick Garage Vehicle & Summon".into(),
+                            value: format!("< {} >", veh_label),
+                        },
+                        MenuRow {
+                            label: "Equip Personal Weapon Storage".into(),
+                            value: format!("< {} >", load_label),
+                        },
+                        MenuRow {
+                            label: "Teleport to Player 2".into(),
+                            value: if s.peer_connected { "TP" } else { "---" }.into(),
+                        },
+                    ],
+                )
+            }
+            Page::MoneySave => {
+                let amt = CASH_AMOUNTS[self.cash_idx % CASH_AMOUNTS.len()];
+                let my_lbl = if s.local_player_name.is_empty() {
+                    "Your"
+                } else {
+                    s.local_player_name.as_str()
+                };
+                let peer_lbl = if s.peer_connected && !s.peer_name.is_empty() {
+                    s.peer_name.as_str()
+                } else {
+                    "Player 2"
+                };
+                let p2_money = if s.peer_connected {
+                    format!("${} / B:${}", s.p2_wallet, s.p2_bank)
+                } else {
+                    "offline".to_string()
+                };
+                (
+                    "MONEY & HOST P2 SAVE",
+                    vec![
+                        MenuRow {
+                            label: format!("Send Cash to {}", peer_lbl),
+                            value: format!("< ${} >", amt),
+                        },
+                        MenuRow {
+                            label: format!("{} Cash / Bank", my_lbl),
+                            value: format!("${} / ${}", s.p1_wallet, s.p1_bank),
+                        },
+                        MenuRow {
+                            label: format!("{} Cash / Bank", peer_lbl),
+                            value: p2_money,
+                        },
+                        MenuRow {
+                            label: format!("Host Save ({})", peer_lbl),
+                            value: if s.role == Role::Host {
+                                if s.p2_save_active { "SAVED ON HOST" } else { "AUTO" }
+                            } else {
+                                "HOST-SYNCED"
+                            }
+                            .into(),
+                        },
+                        MenuRow {
+                            label: format!("Flush {} Save to Disk Now", peer_lbl),
+                            value: if s.role == Role::Host { "SAVE" } else { "HOST ONLY" }.into(),
+                        },
+                    ],
+                )
+            }
+        }
+    }
+
+    fn clamp_cursor(&mut self) {
+        let len = self.rows().1.len();
+        if len == 0 {
+            self.cursor = 0;
+            self.scroll = 0;
+        } else {
+            if self.cursor >= len {
+                self.cursor = len - 1;
+            }
+            let max_vis = 10usize;
+            if self.cursor < self.scroll {
+                self.scroll = self.cursor;
+            } else if self.cursor >= self.scroll + max_vis {
+                self.scroll = self.cursor + 1 - max_vis;
+            }
+        }
+    }
+
+    fn on_up(&mut self) {
+        let len = self.rows().1.len();
+        if len > 0 {
+            self.cursor = if self.cursor == 0 { len - 1 } else { self.cursor - 1 };
+            self.clamp_cursor();
+        }
+    }
+
+    fn on_down(&mut self) {
+        let len = self.rows().1.len();
+        if len > 0 {
+            self.cursor = (self.cursor + 1) % len;
+            self.clamp_cursor();
+        }
+    }
+
+    fn on_left_right(&mut self, dir: i32) {
+        match (self.page, self.cursor) {
+            (Page::Connection, 2) => {
+                let next = if self.snap.role == Role::Host {
+                    Role::Join
+                } else {
+                    Role::Host
+                };
+                self.commands.push(MenuCommand::SetRole(next));
+            }
+            (Page::Connection, 3) => {
+                self.commands.push(MenuCommand::ToggleUpnp);
+            }
+            (Page::Connection, 4) => {
+                self.commands.push(MenuCommand::ToggleHudBadge);
+            }
+            (Page::Character, 2) => {
+                let n = NPC_PED_PRESETS.len();
+                self.npc_idx = (self.npc_idx as isize + dir as isize).rem_euclid(n as isize) as usize;
+            }
+            (Page::VehicleStorage, 2) => {
+                let n = VEHICLE_PRESETS.len();
+                self.veh_idx = (self.veh_idx as isize + dir as isize).rem_euclid(n as isize) as usize;
+            }
+            (Page::VehicleStorage, 3) => {
+                let n = WEAPON_LOADOUTS.len();
+                self.loadout_idx =
+                    (self.loadout_idx as isize + dir as isize).rem_euclid(n as isize) as usize;
+            }
+            (Page::MoneySave, 0) => {
+                let n = CASH_AMOUNTS.len();
+                self.cash_idx =
+                    (self.cash_idx as isize + dir as isize).rem_euclid(n as isize) as usize;
+            }
+            _ => {}
+        }
+    }
+
+    fn on_select(&mut self) {
+        match (self.page, self.cursor) {
+            (Page::Main, 0) => {
+                self.page = Page::Connection;
+                self.cursor = 0;
+                self.scroll = 0;
+            }
+            (Page::Main, 1) => {
+                self.page = Page::Character;
+                self.cursor = 0;
+                self.scroll = 0;
+                self.commands.push(MenuCommand::RefreshWardrobe);
+            }
+            (Page::Main, 2) => {
+                self.page = Page::VehicleStorage;
+                self.cursor = 0;
+                self.scroll = 0;
+            }
+            (Page::Main, 3) => {
+                self.page = Page::MoneySave;
+                self.cursor = 0;
+                self.scroll = 0;
+            }
+            (Page::Main, 4) => self.commands.push(MenuCommand::TeleportToPeer),
+            (Page::Main, 5) => self.commands.push(MenuCommand::SetNetActive(!self.snap.net_active)),
+
+            (Page::Connection, 0) => {
+                self.commands.push(MenuCommand::SetNetActive(!self.snap.net_active))
+            }
+            (Page::Connection, 1) => self.commands.push(MenuCommand::PastePlayerName),
+            (Page::Connection, 2) => self.on_left_right(1),
+            (Page::Connection, 3) => self.commands.push(MenuCommand::ToggleUpnp),
+            (Page::Connection, 4) => self.commands.push(MenuCommand::ToggleHudBadge),
+            (Page::Connection, 5) => self.commands.push(MenuCommand::CopyInvite),
+            (Page::Connection, 6) => self.commands.push(MenuCommand::PasteInvite),
+            (Page::Connection, 7) => self.commands.push(MenuCommand::ReloadConfig),
+            (Page::Connection, 8) => self.commands.push(MenuCommand::SaveConfig),
+
+            (Page::Character, 0) => self.commands.push(MenuCommand::SwitchToJason),
+            (Page::Character, 1) => self.commands.push(MenuCommand::SwitchToLucia),
+            (Page::Character, 2) => self.commands.push(MenuCommand::SwitchToNpc(self.npc_idx)),
+            (Page::Character, 3) => self.commands.push(MenuCommand::RestoreStoryChar),
+            (Page::Character, 4) => {
+                self.page = Page::Wardrobe;
+                self.cursor = 0;
+                self.scroll = 0;
+                self.commands.push(MenuCommand::RefreshWardrobe);
+            }
+            (Page::Character, 5) => self.commands.push(MenuCommand::ForceSyncClothes),
+
+            (Page::Wardrobe, 0) => self.commands.push(MenuCommand::RefreshWardrobe),
+            (Page::Wardrobe, idx) => self.commands.push(MenuCommand::ToggleWardrobeItem(idx - 1)),
+
+            (Page::VehicleStorage, 0) => self.commands.push(MenuCommand::SummonPersonalVehicle),
+            (Page::VehicleStorage, 1) => self.commands.push(MenuCommand::SaveCurrentVehicle),
+            (Page::VehicleStorage, 2) => {
+                self.commands.push(MenuCommand::SelectPersonalVehicle(self.veh_idx))
+            }
+            (Page::VehicleStorage, 3) => {
+                self.commands.push(MenuCommand::EquipWeaponLoadout(self.loadout_idx))
+            }
+            (Page::VehicleStorage, 4) => self.commands.push(MenuCommand::TeleportToPeer),
+
+            (Page::MoneySave, 0) => {
+                let amt = CASH_AMOUNTS[self.cash_idx % CASH_AMOUNTS.len()];
+                self.commands.push(MenuCommand::SendCash(amt));
+            }
+            (Page::MoneySave, 4) => self.commands.push(MenuCommand::SavePeerNow),
+            _ => {}
+        }
+    }
+
+    fn on_back(&mut self) {
+        match self.page {
+            Page::Main => self.visible = false,
+            Page::Wardrobe => {
+                self.page = Page::Character;
+                self.cursor = 4;
+                self.scroll = 0;
+            }
+            _ => {
+                self.page = Page::Main;
+                self.cursor = 0;
+                self.scroll = 0;
+            }
+        }
+    }
+}
+
+fn to_wide(s: &str) -> Vec<u16> {
+    let mut v: Vec<u16> = s.encode_utf16().collect();
+    v.push(0);
+    v
+}
+
+unsafe extern "system" fn enum_proc(hwnd: *mut c_void, lparam: isize) -> i32 {
+    let target_pid = *(lparam as *const u32);
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    if pid == target_pid && IsWindowVisible(hwnd) != 0 {
+        let mut r = Rect::default();
+        if GetWindowRect(hwnd, &mut r) != 0 && (r.right - r.left) >= 640 && (r.bottom - r.top) >= 360 {
+            let out_ptr = (lparam as *mut usize).add(1);
+            *out_ptr = hwnd as usize;
+            return 0;
+        }
+    }
+    1
+}
+
+fn find_game_window_rect(overlay_hwnd: *mut c_void) -> Option<Rect> {
+    let pid = unsafe { win32::GetCurrentProcessId() };
+    let mut state: [usize; 2] = [pid as usize, 0];
+    unsafe {
+        EnumWindows(enum_proc, state.as_mut_ptr() as isize);
+    }
+    let game_hwnd = state[1] as *mut c_void;
+    if game_hwnd.is_null() || game_hwnd == overlay_hwnd {
+        return None;
+    }
+    let mut r = Rect::default();
+    if unsafe { GetWindowRect(game_hwnd, &mut r) } != 0 {
+        Some(r)
+    } else {
+        None
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: *mut c_void,
+    msg: u32,
+    w_param: usize,
+    l_param: isize,
+) -> isize {
+    if msg == WM_PAINT {
+        let mut ps: PaintStruct = std::mem::zeroed();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        if !hdc.is_null() {
+            let is_menu = UI_STATE
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|st| st.visible))
+                .unwrap_or(false);
+            if is_menu {
+                paint_menu(hdc);
+            } else {
+                paint_hud_badge(hdc);
+            }
+        }
+        EndPaint(hwnd, &mut ps);
+        return 0;
+    }
+    DefWindowProcW(hwnd, msg, w_param, l_param)
+}
+
+unsafe fn paint_hud_badge(hdc: *mut c_void) {
+    let mem_dc = CreateCompatibleDC(hdc);
+    let bmp = CreateCompatibleBitmap(hdc, HUD_W, HUD_H);
+    let old_bmp = SelectObject(mem_dc, bmp);
+
+    let bg_brush = CreateSolidBrush(rgb(15, 17, 25));
+    let face = to_wide("Segoe UI");
+    let font_hud = CreateFontW(15, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 4, 0, face.as_ptr());
+
+    let full = Rect {
+        left: 0,
+        top: 0,
+        right: HUD_W,
+        bottom: HUD_H,
+    };
+    FillRect(mem_dc, &full, bg_brush);
+
+    let snap = UI_STATE
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|st| st.snap.clone()))
+        .unwrap_or_default();
+
+    let accent_col = if !snap.net_active {
+        rgb(220, 80, 90)
+    } else if snap.peer_connected {
+        rgb(64, 224, 132)
+    } else {
+        rgb(255, 195, 72)
+    };
+    let accent_brush = CreateSolidBrush(accent_col);
+    let bar = Rect {
+        left: 0,
+        top: 0,
+        right: 5,
+        bottom: HUD_H,
+    };
+    FillRect(mem_dc, &bar, accent_brush);
+
+    let top_border = Rect {
+        left: 5,
+        top: HUD_H - 2,
+        right: HUD_W,
+        bottom: HUD_H,
+    };
+    let border_brush = CreateSolidBrush(rgb(38, 44, 62));
+    FillRect(mem_dc, &top_border, border_brush);
+
+    SetBkMode(mem_dc, TRANSPARENT_BK);
+    let old_font = SelectObject(mem_dc, font_hud);
+
+    let my_name = if snap.local_player_name.is_empty() {
+        "Player"
+    } else {
+        snap.local_player_name.as_str()
+    };
+    let toast_active = snap
+        .toast_until
+        .map(|t| Instant::now() < t)
+        .unwrap_or(false)
+        && !snap.toast.is_empty();
+
+    if toast_active {
+        SetTextColor(mem_dc, rgb(255, 220, 120));
+        draw_text_rect(
+            mem_dc,
+            &snap.toast,
+            12,
+            0,
+            HUD_W - 50,
+            HUD_H,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+    } else {
+        let label = if !snap.net_active {
+            format!("CO-OP OFFLINE  |  {}", my_name)
+        } else if snap.peer_connected {
+            let rtt = snap
+                .rtt_ms
+                .map(|r| format!(" ({:.0}ms)", r))
+                .unwrap_or_default();
+            format!("LIVE  |  {} & {}{}", my_name, snap.peer_name, rtt)
+        } else if snap.role == Role::Host {
+            format!("HOST  |  {}  (Waiting for P2)", my_name)
+        } else {
+            format!("JOIN  |  {} -> {}", my_name, snap.host_addr)
+        };
+        SetTextColor(mem_dc, rgb(236, 240, 248));
+        draw_text_rect(
+            mem_dc,
+            &label,
+            12,
+            0,
+            HUD_W - 50,
+            HUD_H,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+    }
+
+    SetTextColor(mem_dc, rgb(125, 210, 230));
+    draw_text_rect(
+        mem_dc,
+        "[F5]",
+        HUD_W - 48,
+        0,
+        HUD_W - 8,
+        HUD_H,
+        DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+    );
+
+    BitBlt(hdc, 0, 0, HUD_W, HUD_H, mem_dc, 0, 0, SRCCOPY);
+
+    SelectObject(mem_dc, old_font);
+    SelectObject(mem_dc, old_bmp);
+    DeleteObject(font_hud);
+    DeleteObject(bg_brush);
+    DeleteObject(accent_brush);
+    DeleteObject(border_brush);
+    DeleteObject(bmp);
+    DeleteDC(mem_dc);
+}
+
+unsafe fn paint_menu(hdc: *mut c_void) {
+    let mem_dc = CreateCompatibleDC(hdc);
+    let bmp = CreateCompatibleBitmap(hdc, MENU_W, MENU_H);
+    let old_bmp = SelectObject(mem_dc, bmp);
+
+    let bg_brush = CreateSolidBrush(rgb(15, 17, 24));
+    let header_brush = CreateSolidBrush(rgb(192, 36, 128));
+    let sub_brush = CreateSolidBrush(rgb(24, 28, 40));
+    let sel_brush = CreateSolidBrush(rgb(0, 175, 208));
+    let footer_brush = CreateSolidBrush(rgb(20, 23, 33));
+    let border_brush = CreateSolidBrush(rgb(0, 175, 208));
+
+    let face = to_wide("Segoe UI");
+    let font_title = CreateFontW(24, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 4, 0, face.as_ptr());
+    let font_sub = CreateFontW(15, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 4, 0, face.as_ptr());
+    let font_row = CreateFontW(17, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 4, 0, face.as_ptr());
+    let font_small = CreateFontW(14, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, face.as_ptr());
+
+    let full = Rect {
+        left: 0,
+        top: 0,
+        right: MENU_W,
+        bottom: MENU_H,
+    };
+    FillRect(mem_dc, &full, bg_brush);
+
+    // Header
+    let hdr = Rect {
+        left: 0,
+        top: 0,
+        right: MENU_W,
+        bottom: 52,
+    };
+    FillRect(mem_dc, &hdr, header_brush);
+    let accent = Rect {
+        left: 0,
+        top: 52,
+        right: MENU_W,
+        bottom: 55,
+    };
+    FillRect(mem_dc, &accent, border_brush);
+
+    // Snapshot UI state for rendering
+    let render_data = UI_STATE.lock().ok().and_then(|g| {
+        g.as_ref().map(|st| {
+            let (title, rows) = st.rows();
+            (title, rows, st.cursor, st.scroll, st.snap.clone())
+        })
+    });
+
+    SetBkMode(mem_dc, TRANSPARENT_BK);
+    let old_font = SelectObject(mem_dc, font_title);
+    SetTextColor(mem_dc, rgb(255, 255, 255));
+    draw_text_rect(mem_dc, "LARP CO-OP", 16, 0, MENU_W - 165, 52, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    let hdr_right = render_data
+        .as_ref()
+        .map(|(_, _, _, _, s)| format!("{}  [F5]", s.local_player_name))
+        .unwrap_or_else(|| "v3  [F5]".to_string());
+    SelectObject(mem_dc, font_sub);
+    SetTextColor(mem_dc, rgb(255, 225, 242));
+    draw_text_rect(
+        mem_dc,
+        &hdr_right,
+        MENU_W - 170,
+        0,
+        MENU_W - 14,
+        52,
+        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+    );
+
+    if let Some((page_title, rows, cursor, scroll, snap)) = render_data {
+        // Subheader status bar
+        let sub = Rect {
+            left: 0,
+            top: 55,
+            right: MENU_W,
+            bottom: 86,
+        };
+        FillRect(mem_dc, &sub, sub_brush);
+        let status_txt = if !snap.net_active {
+            "OFFLINE".to_string()
+        } else if snap.peer_connected {
+            let rtt = snap
+                .rtt_ms
+                .map(|r| format!("{:.0}ms", r))
+                .unwrap_or_else(|| "...".into());
+            format!("CONNECTED: {} ({})", snap.peer_name, rtt)
+        } else if snap.role == Role::Host {
+            format!("HOSTING (UDP {})", snap.listen_port)
+        } else {
+            format!("JOINING {}", snap.host_addr)
+        };
+        let status_col = if !snap.net_active {
+            rgb(230, 95, 95)
+        } else if snap.peer_connected {
+            rgb(80, 240, 140)
+        } else {
+            rgb(255, 200, 80)
+        };
+
+        SelectObject(mem_dc, font_sub);
+        SetTextColor(mem_dc, rgb(185, 195, 215));
+        draw_text_rect(mem_dc, page_title, 14, 55, 205, 86, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        SetTextColor(mem_dc, status_col);
+        draw_text_rect(mem_dc, &status_txt, 195, 55, MENU_W - 14, 86, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        // Rows (up to 10 visible)
+        SelectObject(mem_dc, font_row);
+        let row_h = 36;
+        let top_y = 94;
+        let max_vis = 10usize;
+        for (slot, (idx, row)) in rows
+            .iter()
+            .enumerate()
+            .skip(scroll)
+            .take(max_vis)
+            .enumerate()
+        {
+            let y0 = top_y + (slot as i32) * row_h;
+            let y1 = y0 + row_h - 2;
+            let selected = idx == cursor;
+            if selected {
+                let r = Rect {
+                    left: 8,
+                    top: y0,
+                    right: MENU_W - 8,
+                    bottom: y1,
+                };
+                FillRect(mem_dc, &r, sel_brush);
+                SetTextColor(mem_dc, rgb(12, 16, 22));
+            } else {
+                SetTextColor(mem_dc, rgb(232, 236, 244));
+            }
+            draw_text_rect(
+                mem_dc,
+                &row.label,
+                16,
+                y0,
+                MENU_W - 145,
+                y1,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            if !selected {
+                SetTextColor(mem_dc, rgb(125, 210, 230));
+            }
+            draw_text_rect(
+                mem_dc,
+                &row.value,
+                MENU_W - 150,
+                y0,
+                MENU_W - 16,
+                y1,
+                DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+        }
+
+        // Toast + Footer
+        let toast_r = Rect {
+            left: 0,
+            top: MENU_H - 74,
+            right: MENU_W,
+            bottom: MENU_H - 40,
+        };
+        FillRect(mem_dc, &toast_r, sub_brush);
+        SelectObject(mem_dc, font_sub);
+        let toast_active = snap
+            .toast_until
+            .map(|t| Instant::now() < t)
+            .unwrap_or(true);
+        let toast_msg = if toast_active && !snap.toast.is_empty() {
+            snap.toast.as_str()
+        } else {
+            "F6: Send $1k | F7: Personal Car | F8: Status Log"
+        };
+        SetTextColor(mem_dc, rgb(255, 215, 110));
+        draw_text_rect(
+            mem_dc,
+            toast_msg,
+            12,
+            MENU_H - 74,
+            MENU_W - 12,
+            MENU_H - 40,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        let foot_r = Rect {
+            left: 0,
+            top: MENU_H - 40,
+            right: MENU_W,
+            bottom: MENU_H,
+        };
+        FillRect(mem_dc, &foot_r, footer_brush);
+        SelectObject(mem_dc, font_small);
+        SetTextColor(mem_dc, rgb(155, 165, 185));
+        draw_text_rect(
+            mem_dc,
+            "UP/DN Move | LT/RT Value | ENTER Select | BKSP Back | F5 Hide",
+            12,
+            MENU_H - 40,
+            MENU_W - 12,
+            MENU_H,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+    }
+
+    BitBlt(hdc, 0, 0, MENU_W, MENU_H, mem_dc, 0, 0, SRCCOPY);
+
+    SelectObject(mem_dc, old_font);
+    SelectObject(mem_dc, old_bmp);
+    DeleteObject(font_title);
+    DeleteObject(font_sub);
+    DeleteObject(font_row);
+    DeleteObject(font_small);
+    DeleteObject(bg_brush);
+    DeleteObject(header_brush);
+    DeleteObject(sub_brush);
+    DeleteObject(sel_brush);
+    DeleteObject(footer_brush);
+    DeleteObject(border_brush);
+    DeleteObject(bmp);
+    DeleteDC(mem_dc);
+}
+
+unsafe fn draw_text_rect(
+    hdc: *mut c_void,
+    text: &str,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    flags: u32,
+) {
+    let w = to_wide(text);
+    let mut r = Rect {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    DrawTextW(hdc, w.as_ptr(), (w.len() - 1) as i32, &mut r, flags);
+}
+
+fn run_overlay_loop() {
+    // CRITICAL: Wait until GTA VI has already created its own `Americas` window, bound its DXGI swapchain,
+    // and started running live script frames before creating our overlay HWND inside the same process!
+    // Creating a Win32 window earlier causes larp's swapchain init to grab our 410x34 overlay HWND.
+    while !OVERLAY_STOP.load(Ordering::Acquire) {
+        let ready = UI_STATE
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|st| st.snap.engine_active))
+            .unwrap_or(false);
+        if ready {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if OVERLAY_STOP.load(Ordering::Acquire) {
+        return;
+    }
+
+    let class_name = to_wide("LarpCoopOverlayMenuClass");
+    let win_title = to_wide("Larp Co-op Menu");
+    let hinst = unsafe { win32::GetModuleHandleW(ptr::null()) };
+
+    let wc = WndClassExW {
+        cb_size: std::mem::size_of::<WndClassExW>() as u32,
+        style: 0,
+        lpfn_wnd_proc: wnd_proc,
+        cb_cls_extra: 0,
+        cb_wnd_extra: 0,
+        h_instance: hinst,
+        h_icon: ptr::null_mut(),
+        h_cursor: ptr::null_mut(),
+        hbr_background: ptr::null_mut(),
+        lpsz_menu_name: ptr::null(),
+        lpsz_class_name: class_name.as_ptr(),
+        h_icon_sm: ptr::null_mut(),
+    };
+
+    unsafe {
+        let _ = RegisterClassExW(&wc);
+    }
+
+    let ex_style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    let hwnd = unsafe {
+        CreateWindowExW(
+            ex_style,
+            class_name.as_ptr(),
+            win_title.as_ptr(),
+            WS_POPUP,
+            40,
+            40,
+            MENU_W,
+            MENU_H,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            hinst,
+            ptr::null_mut(),
+        )
+    };
+    if hwnd.is_null() {
+        return;
+    }
+
+    unsafe {
+        SetLayeredWindowAttributes(hwnd, 0, 232, LWA_ALPHA);
+        ShowWindow(hwnd, SW_HIDE);
+    }
+
+    let mut f5_down = false;
+    let mut up_down = false;
+    let mut dn_down = false;
+    let mut lt_down = false;
+    let mut rt_down = false;
+    let mut ok_down = false;
+    let mut bk_down = false;
+    let mut last_mode: u8 = 0; // 0=hidden, 1=hud badge, 2=full menu
+    let mut last_pos_check = Instant::now()
+        .checked_sub(Duration::from_secs(1))
+        .unwrap_or_else(Instant::now);
+    let mut last_redraw = Instant::now();
+
+    while !OVERLAY_STOP.load(Ordering::Acquire) {
+        // Pump Win32 messages
+        unsafe {
+            let mut msg: Msg = std::mem::zeroed();
+            while PeekMessageW(&mut msg, hwnd, 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+
+        let mut dirty = false;
+        let f5 = win32::is_key_pressed_edge(win32::VK_F5, &mut f5_down);
+
+        let (menu_visible, hud_enabled) = if let Ok(mut g) = UI_STATE.lock() {
+            if let Some(st) = g.as_mut() {
+                if f5 {
+                    st.visible = !st.visible;
+                    dirty = true;
+                }
+                if st.visible {
+                    let up = win32::is_key_down(win32::VK_UP) || win32::is_key_down(win32::VK_NUMPAD8);
+                    let dn = win32::is_key_down(win32::VK_DOWN) || win32::is_key_down(win32::VK_NUMPAD2);
+                    let lt = win32::is_key_down(win32::VK_LEFT) || win32::is_key_down(win32::VK_NUMPAD4);
+                    let rt = win32::is_key_down(win32::VK_RIGHT) || win32::is_key_down(win32::VK_NUMPAD6);
+                    let ok = win32::is_key_down(win32::VK_RETURN) || win32::is_key_down(win32::VK_NUMPAD5);
+                    let bk = win32::is_key_down(win32::VK_BACK) || win32::is_key_down(win32::VK_NUMPAD0);
+
+                    if up && !up_down {
+                        st.on_up();
+                        dirty = true;
+                    }
+                    if dn && !dn_down {
+                        st.on_down();
+                        dirty = true;
+                    }
+                    if lt && !lt_down {
+                        st.on_left_right(-1);
+                        dirty = true;
+                    }
+                    if rt && !rt_down {
+                        st.on_left_right(1);
+                        dirty = true;
+                    }
+                    if ok && !ok_down {
+                        st.on_select();
+                        dirty = true;
+                    }
+                    if bk && !bk_down {
+                        st.on_back();
+                        dirty = true;
+                    }
+                    up_down = up;
+                    dn_down = dn;
+                    lt_down = lt;
+                    rt_down = rt;
+                    ok_down = ok;
+                    bk_down = bk;
+                }
+                (st.visible, st.snap.show_hud_badge)
+            } else {
+                (false, false)
+            }
+        } else {
+            (false, false)
+        };
+
+        let game_rect = if menu_visible || hud_enabled {
+            if last_mode == 0 || last_pos_check.elapsed() >= Duration::from_millis(250) {
+                last_pos_check = Instant::now();
+                find_game_window_rect(hwnd)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let desired_mode: u8 = if menu_visible {
+            2
+        } else if hud_enabled {
+            if last_mode != 0 || game_rect.is_some() {
+                1
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+
+        if desired_mode != last_mode {
+            last_mode = desired_mode;
+            match desired_mode {
+                0 => unsafe {
+                    ShowWindow(hwnd, SW_HIDE);
+                },
+                1 => {
+                    let (x, y) = game_rect
+                        .or_else(|| find_game_window_rect(hwnd))
+                        .map(|gr| (gr.left + 16, gr.top + 42))
+                        .unwrap_or((24, 48));
+                    unsafe {
+                        SetLayeredWindowAttributes(hwnd, 0, 214, LWA_ALPHA);
+                        SetWindowPos(hwnd, HWND_TOPMOST, x, y, HUD_W, HUD_H, SWP_NOACTIVATE);
+                        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    }
+                    dirty = true;
+                }
+                _ => {
+                    let (x, y) = game_rect
+                        .or_else(|| find_game_window_rect(hwnd))
+                        .map(|gr| (gr.left + 24, gr.top + 44))
+                        .unwrap_or((32, 48));
+                    unsafe {
+                        SetLayeredWindowAttributes(hwnd, 0, 234, LWA_ALPHA);
+                        SetWindowPos(hwnd, HWND_TOPMOST, x, y, MENU_W, MENU_H, SWP_NOACTIVATE);
+                        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    }
+                    dirty = true;
+                }
+            }
+        } else if desired_mode != 0 {
+            if let Some(gr) = game_rect {
+                let (x, y) = if desired_mode == 2 {
+                    (gr.left + 24, gr.top + 44)
+                } else {
+                    (gr.left + 16, gr.top + 42)
+                };
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        x,
+                        y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+
+        if desired_mode != 0 {
+            let interval = if desired_mode == 2 { 180 } else { 350 };
+            if dirty || last_redraw.elapsed() >= Duration::from_millis(interval) {
+                last_redraw = Instant::now();
+                unsafe {
+                    InvalidateRect(hwnd, ptr::null(), 0);
+                }
+            }
+        }
+
+        std::thread::sleep(Duration::from_millis(16));
+    }
+
+    unsafe {
+        DestroyWindow(hwnd);
+    }
+}

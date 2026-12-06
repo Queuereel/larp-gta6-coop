@@ -1,0 +1,15 @@
+﻿/target/
+tools/coop-src/target/
+cache/
+data/
+data-coop/
+logs/
+dist/
+backups/
+game-dir.txt
+launcher-state.ini
+options.ini
+*.exe
+*.dll
+*.zip
+*.log

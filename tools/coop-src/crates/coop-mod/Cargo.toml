@@ -1,0 +1,16 @@
+[package]
+name = "coop-mod"
+version = "0.2.0"
+edition = "2021"
+description = "Self-contained 2-player in-world co-op DLL for GTA VI v1.0.2.1 on larp"
+
+[lib]
+name = "coop_mod"
+crate-type = ["cdylib"]
+
+[dependencies]
+coop-proto = { path = "../coop-proto" }
+minhook-sys = "0.1.1"
+
+[build-dependencies]
+cc = "1"
