@@ -1,0 +1,27 @@
+!!! READ THIS BEFORE BUILDING, RELEASING OR PLAYING !!!
+========================================================
+
+The current main branch is a HALF-FINISHED CHECKPOINT (commit fd3642f).
+The coop mod WILL NOT BUILD and must NOT be released until every box below is ticked.
+
+MUST DO, IN THIS ORDER
+----------------------
+[ ] 1. engine.rs  - wire in world_sync (WorldSyncRuntime), send health/death,
+                    remove old single-car code, spawn Player 2 immediately,
+                    add P2 visibility watchdog, seat P2 into synced cars.
+[ ] 2. lib.rs     - add "mod world_sync;", use peek_latest(), route packets
+                    7 + 19..24, send outbound world packets, send full WorldState.
+[ ] 3. coop-bot   - update for the new v4 PlayerState / VehicleState / WorldState.
+[ ] 4. Build      - cargo test --workspace must pass with 0 errors.
+[ ] 5. In-game test with BOTH players on the new build.
+[ ] 6. Only then: bump launcher to v4.2.0, build packs, push, GitHub release,
+       update the Google Drive pack.
+
+DO NOT
+------
+- Do NOT run build-release-packs.ps1 or upload to Google Drive before step 5.
+- Do NOT give the friend a build from this commit.
+- Do NOT mix old (v3) and new (v4) builds - they cannot connect to each other.
+
+Details of what is done and what each step involves: SYNC-PROGRESS.txt
+Delete this file once all steps are complete.
