@@ -34,6 +34,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static HMODULE_ADDR: AtomicUsize = AtomicUsize::new(0);
+/// Newest traffic batch number received from the host.
+static LAST_TRAFFIC_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 const ENV_LARP_MOD_PROFILE: &[u16] = &[
     b'L' as u16,
@@ -1467,6 +1469,8 @@ fn handle_packet(
                     sh.local_outfit_dirty = true;
                 }
 
+                LAST_TRAFFIC_SEQ.store(0, Ordering::Relaxed);
+
                 *peer = Some(PeerConnection {
                     addr: src,
                     name: player_name,
@@ -1518,6 +1522,7 @@ fn handle_packet(
                 if let Ok(mut sh) = SHARED.lock() {
                     sh.local_outfit_dirty = true;
                 }
+                LAST_TRAFFIC_SEQ.store(0, Ordering::Relaxed);
                 *peer = Some(PeerConnection {
                     addr: src,
                     name: peer_name,
@@ -1797,12 +1802,20 @@ fn handle_packet(
                 }
             }
         }
-        Packet::TrafficBatch { entries, .. } => {
+        Packet::TrafficBatch { seq, entries } => {
             if let Some(ref mut p) = peer {
                 if p.addr == src {
                     p.last_rx = Instant::now();
                     p.rx_packets += 1;
-                    if cfg.traffic_sync && cfg.role == Role::Join {
+                    // UDP can deliver an older batch after a newer one: drop it. A big jump
+                    // back means the host restarted its numbering.
+                    let last = LAST_TRAFFIC_SEQ.load(Ordering::Relaxed);
+                    let ahead = seq.wrapping_sub(last) as i32;
+                    let fresh = last == 0 || ahead > 0 || ahead < -1000;
+                    if fresh {
+                        LAST_TRAFFIC_SEQ.store(seq, Ordering::Relaxed);
+                    }
+                    if fresh && cfg.traffic_sync && cfg.role == Role::Join {
                         if let Ok(mut sh) = SHARED.lock() {
                             sh.traffic_in = Some(entries);
                         }

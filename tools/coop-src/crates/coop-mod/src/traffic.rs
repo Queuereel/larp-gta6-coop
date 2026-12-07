@@ -146,7 +146,6 @@ pub struct TrafficRuntime {
     spawning: Option<Spawning>,
     failed: HashMap<u64, Instant>,
     claimed: HashSet<u16>,
-    using_check_frame: u64,
     /// The players are close enough for the host's traffic to stand in for ours.
     covering: bool,
     pub outbound_claims: Vec<u16>,
@@ -168,7 +167,6 @@ impl TrafficRuntime {
             spawning: None,
             failed: HashMap::new(),
             claimed: HashSet::new(),
-            using_check_frame: 0,
             covering: false,
             outbound_claims: Vec::new(),
             events: Vec::new(),
@@ -241,7 +239,7 @@ impl TrafficRuntime {
         };
         if !self.update_cover(players) {
             // Far apart: nothing of ours exists around them; their game keeps its own traffic.
-            self.tracked.clear();
+            // (What we track stays, so a late claim can still remove our copy.)
             return None;
         }
         if frame % SCAN_EVERY_FRAMES == 0 {
@@ -349,13 +347,29 @@ impl TrafficRuntime {
         Some(out)
     }
 
+    /// The next id not in use and never claimed by the joiner (it ignores claimed ids).
+    fn alloc_id(&mut self) -> Option<u16> {
+        for _ in 0..u16::MAX {
+            let id = self.next_id;
+            self.next_id = self.next_id.wrapping_add(1).max(1);
+            if !self.claimed_by_peer.contains(&id) && !self.tracked.iter().any(|t| t.id == id) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
     fn host_register(&mut self, natives: &NativeTable, frame: u64, ent: Entity, ped: bool, players: &Players) {
         if !ent.is_valid() || ent == players.me || players.exclude.contains(&ent) {
             return;
         }
-        if let Some(t) = self.tracked.iter_mut().find(|t| t.ent == ent) {
-            t.last_seen = frame;
-            return;
+        if let Some(i) = self.tracked.iter().position(|t| t.ent == ent) {
+            // The game reuses handles: a different model is a different car or person.
+            if natives.get_entity_model(ent) == self.tracked[i].model {
+                self.tracked[i].last_seen = frame;
+                return;
+            }
+            self.tracked.swap_remove(i);
         }
         if self.tracked.len() >= MAX_TRACKED || !natives.does_entity_exist(ent) {
             return;
@@ -370,8 +384,9 @@ impl TrafficRuntime {
         if model == 0 {
             return;
         }
-        let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let Some(id) = self.alloc_id() else {
+            return;
+        };
         self.tracked.push(Tracked {
             ent,
             id,
@@ -445,8 +460,8 @@ impl TrafficRuntime {
         }
 
         // Getting into a copy (entering counts, so it stops driving off): it is ours now.
-        if frame.saturating_sub(self.using_check_frame) >= 5 {
-            self.using_check_frame = frame;
+        // Checked every frame, before the copies are moved.
+        {
             let using = natives.get_vehicle_ped_is_using(players.me);
             if using.is_valid() {
                 let took = self

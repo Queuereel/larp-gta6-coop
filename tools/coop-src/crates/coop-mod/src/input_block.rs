@@ -62,6 +62,8 @@ const PAGE_MENU_OPEN: usize = 3;
 const PAGE_HEARTBEAT: usize = 4;
 const MEM_COMMIT: u32 = 0x1000;
 const PAGE_READWRITE: u32 = 0x04;
+const PAGE_EXECUTE_READWRITE: u32 = 0x40;
+const PAGE_GUARD: u32 = 0x100;
 
 /// Larp's pad button bits, as the trainer page publishes them.
 pub const PAD_A: u32 = 0x4;
@@ -285,7 +287,6 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: usize, lparam: isize) ->
 /// Owns the hooks: installs them while WANT is set, removes them when it is not.
 /// Messages only wake it; WANT says what to do, so no wake-up can be lost.
 fn hook_thread() {
-    let hmod = crate::HMODULE_ADDR.load(Ordering::Acquire) as *mut c_void;
     let mut msg: Msg = unsafe { std::mem::zeroed() };
     // SAFETY: makes this thread's message queue before others post to it.
     unsafe { peek_message_w(&mut msg, ptr::null_mut(), WM_USER, WM_USER, PM_NOREMOVE) };
@@ -297,11 +298,17 @@ fn hook_thread() {
     let mut warned = false;
     loop {
         let want = WANT.load(Ordering::SeqCst);
-        if want && kb.is_null() {
-            // SAFETY: global low-level hooks whose procedures live in this DLL.
+        if want && (kb.is_null() || ms.is_null()) {
+            let hmod = crate::HMODULE_ADDR.load(Ordering::Acquire) as *mut c_void;
+            // SAFETY: global low-level hooks whose procedures live in this DLL. Each one is
+            // installed only while missing, so a failed one is retried and none leaks.
             unsafe {
-                kb = SetWindowsHookExW(WH_KEYBOARD_LL, keyboard_proc, hmod, 0);
-                ms = SetWindowsHookExW(WH_MOUSE_LL, mouse_proc, hmod, 0);
+                if kb.is_null() {
+                    kb = SetWindowsHookExW(WH_KEYBOARD_LL, keyboard_proc, hmod, 0);
+                }
+                if ms.is_null() {
+                    ms = SetWindowsHookExW(WH_MOUSE_LL, mouse_proc, hmod, 0);
+                }
             }
             if (kb.is_null() || ms.is_null()) && !warned {
                 warned = true;
@@ -359,7 +366,8 @@ fn page() -> Option<&'static [AtomicU32; 5]> {
             std::mem::size_of::<MemoryBasicInformation>(),
         )
     };
-    if n == 0 || info.state != MEM_COMMIT || info.protect != PAGE_READWRITE || info.base_address as usize != PAGE_ADDR {
+    let writable = info.protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE) != 0 && info.protect & PAGE_GUARD == 0;
+    if n == 0 || info.state != MEM_COMMIT || !writable || info.base_address as usize != PAGE_ADDR {
         return None;
     }
     // SAFETY: committed read-write memory; only atomics are read.

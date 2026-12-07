@@ -1201,10 +1201,12 @@ impl EngineRuntime {
 
         // 8b. Hide our own copy of the protagonist Player 2 plays; then traffic sync.
         if peer_connected && has_live_player {
-            if self.frames_run % 60 == 0 {
+            if self.frames_run % 15 == 0 {
                 let remote_char = remote_player.as_ref().map_or(0, |rp| rp.char_hash);
                 self.tick_story_double(me, remote_char, &mut events);
             }
+        } else if self.p2_story_double.is_valid() {
+            self.restore_story_double(me);
         }
         let traffic_out = self.tick_traffic(
             me,
@@ -1253,11 +1255,10 @@ impl EngineRuntime {
             if traffic_out.is_some() {
                 sh.traffic_out = traffic_out;
             }
-            if sh.traffic_claims_out.len() < 64 {
-                sh.traffic_claims_out.append(&mut self.traffic.outbound_claims);
-            } else {
-                self.traffic.outbound_claims.clear();
-            }
+            // Claims wait here if the network thread is behind; none is dropped.
+            let room = 64usize.saturating_sub(sh.traffic_claims_out.len());
+            let n = room.min(self.traffic.outbound_claims.len());
+            sh.traffic_claims_out.extend(self.traffic.outbound_claims.drain(..n));
             let st = self.traffic.stats();
             sh.traffic_tracked = st.tracked;
             sh.traffic_mirrors = st.mirrors;
@@ -3096,10 +3097,20 @@ impl EngineRuntime {
         events: &mut Vec<String>,
     ) -> Option<Vec<TrafficEntry>> {
         if !live || !self.traffic_enabled {
-            if !live || self.role == Role::Join {
+            if self.role == Role::Join {
                 self.traffic.reset(&self.natives, self.base);
+                self.pending_traffic_claims.clear();
+            } else if live {
+                // Off on the host: still remove the cars the joiner already took.
+                let keep = [self.p2_ped, self.p2_veh];
+                let players = Players { me, my_pos: local_pos, peer_pos, exclude: &keep };
+                for id in std::mem::take(&mut self.pending_traffic_claims) {
+                    self.traffic.host_claim(&self.natives, id, &players);
+                }
+            } else {
+                // Keep the claims for when we are back (a reload, a death screen).
+                self.pending_traffic_claims.truncate(64);
             }
-            self.pending_traffic_claims.clear();
             events.append(&mut self.traffic.events);
             return None;
         }
