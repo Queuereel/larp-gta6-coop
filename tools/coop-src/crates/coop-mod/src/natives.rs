@@ -166,6 +166,7 @@ pub mod id {
     // handlers read the argument layouts used below (vector, radius, model qword, flags dword
     // -> 16-byte entity; GET_CLOSEST_PED writes a 16-byte entity, zeroed on a miss; the
     // density multipliers take one float).
+    #[allow(dead_code)]
     pub const GET_CLOSEST_VEHICLE: u64 = 0xC9BA_E7E4_AD0B_A2FC;
     pub const GET_CLOSEST_PED: u64 = 0x5880_7E9B_3CC5_4789;
     pub const SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x03D8_4ECC_9F9C_8B14;
@@ -708,6 +709,11 @@ impl NativeTable {
     }
 
     /// The vehicle nearest `pos` within `radius` (any model), or `Entity::NONE`.
+    ///
+    /// Do not call this on image `b99f876b74d4a77f`. The handler (`0x04A824C0`)
+    /// follows a streamed-out vehicle and reads `[null+8]` at `game+0x4AAD563`.
+    /// Larp treats that as fatal for the script thread. Traffic sync no longer uses it.
+    #[allow(dead_code)]
     pub fn get_closest_vehicle(&self, pos: Vec3, radius: f32, flags: i32) -> Entity {
         let p = pos.cells();
         self.call(

@@ -1,9 +1,11 @@
 //! Traffic sync, light: the host's cars (with their drivers) and pedestrians near the
 //! players show up in the joiner's game.
 //!
-//! - Host: probes points around both players with `GET_CLOSEST_VEHICLE` / `GET_CLOSEST_PED`,
-//!   keeps the entities it finds, and about ten times a second sends the ones nearest the
-//!   joiner (up to `MAX_TRAFFIC_ENTRIES`) as a `TrafficBatch`.
+//! - Host: probes points around both players with `GET_CLOSEST_PED`, keeps the pedestrians
+//!   it finds, and about ten times a second sends the ones nearest the joiner (up to
+//!   `MAX_TRAFFIC_ENTRIES`) as a `TrafficBatch`. Cars are not probed: `GET_CLOSEST_VEHICLE`
+//!   on this image (handler `0x04A824C0`) reads a null pool object at `game+0x4AAD563`
+//!   and Larp kills the script thread. Seen 2026-12-07, frames frozen at 6548.
 //! - Joiner: while batches come, its own game makes no new traffic or pedestrians; it spawns
 //!   copies of the host's (and a driver in each car) and moves them along the host's path.
 //!   Getting into a copy makes the car the joiner's: a `TrafficClaim` tells the host to drop
@@ -25,10 +27,7 @@ const SCAN_EVERY_FRAMES: u64 = 2;
 const PROBES_PER_STEP: usize = 3;
 /// A batch every this many frames (about 10 a second at 60 fps).
 const SEND_EVERY_FRAMES: u64 = 6;
-const VEH_PROBE_RADIUS: f32 = 24.0;
 const PED_PROBE_RADIUS: f32 = 18.0;
-/// `GET_CLOSEST_VEHICLE` flags: any vehicle, driven or parked (as upstream uses it).
-const CLOSEST_VEHICLE_FLAGS: i32 = 70;
 /// Host: stop tracking what no probe found for this long, or what is this far from both players.
 const FORGET_AFTER_FRAMES: u64 = 240;
 const KEEP_RANGE_M: f32 = 160.0;
@@ -270,8 +269,6 @@ impl TrafficRuntime {
                 let center = centers[(idx / n) % centers.len()];
                 let off = PROBE_PATTERN[idx % n];
                 let probe = Vec3::from_arr([center[0] + off[0], center[1] + off[1], center[2]]);
-                let veh = natives.get_closest_vehicle(probe, VEH_PROBE_RADIUS, CLOSEST_VEHICLE_FLAGS);
-                self.host_register(natives, frame, veh, false, players);
                 let ped = natives.get_closest_ped(probe, PED_PROBE_RADIUS);
                 self.host_register(natives, frame, ped, true, players);
             }
@@ -359,7 +356,7 @@ impl TrafficRuntime {
         if !self.announced {
             self.announced = true;
             self.events.push(format!(
-                "Traffic sync: sending our cars and pedestrians to Player 2 ({} found so far)",
+                "Traffic sync: sending pedestrians to Player 2 ({} found so far). Cars stay local: the vehicle search crashes this game build",
                 self.tracked.len()
             ));
         }
