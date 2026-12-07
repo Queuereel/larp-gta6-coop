@@ -1,0 +1,65 @@
+HOST-PRIORITY P2P SYNC - WORK IN PROGRESS (protocol v4)
+=======================================================
+Status: PARTIAL. Not built or released yet. The coop-mod crate will not
+compile until engine.rs / lib.rs / coop-bot are updated for the new v4 fields.
+
+DONE
+----
+Groundwork
+- Local workspace synced to GitHub main (1366a76, v4.1.0); baseline tests passed.
+- All 24 RAGE 9 natives used by the new sync checked directly against
+  game_scarlett_master.exe (build 1.0.2.1). Findings:
+    * Wanted level is per-ped (GET/SET_PED_WANTED_LEVEL), not per-player.
+    * Weather uses 32-bit weather hashes directly (GET/SET_WEATHER_TYPE_TRANSITION).
+
+Code
+- wardrobe.rs: CLOTHES BUG FIX. Valid RAGE 9 inventory handles have bit 31 set
+  (e.g. 0xC0000003 = -1073741821). The old "inv <= 0" check rejected every valid
+  handle, so clothes never synced. Now only 0 and -1 are treated as invalid.
+- coop-proto (protocol v3 -> v4):
+    * PlayerState: health, max_health, FLAG_DEAD.
+    * VehicleState: owner_is_joiner, lease_epoch, full rotation, flags
+      (engine/siren/brake/lights/dead/personal), health, SEAT_NONE.
+    * WorldState: weather (current/next/blend), wanted stars, max stars, seq.
+    * New packets 19-24: VehicleClaimRequest, VehicleClaimAck,
+      VehicleLeaseUpdate, VehicleRegistryBatch, WorldPedsBatch, WorldEvent
+      (CrimeReport, EntityDamage).
+    * Older Hello/SaveRequest still decode so the host can reject old clients
+      with a clear "update the mod" message.
+- sync.rs: Host-priority rules for driver leases, vehicle authority and wanted
+  escalation (+ tests). This session: a stale or same-epoch host packet can no
+  longer revoke a car the joiner is actively driving (tests added, not yet run).
+- jitter.rs / remote.rs: peak-interval delay envelope and read-only peek_latest()
+  (fixes the double-sampling that caused 25-76% extrapolation). Not wired into
+  lib.rs yet.
+- natives.rs: 24 verified natives + safe wrappers (alpha, rotation, health,
+  death, siren, lights, wanted, weather, ambient suppression, closest
+  vehicle/ped, last vehicle, delete entity).
+- world_sync.rs (NEW, ~2200 lines, not compiled yet):
+    * Registry of up to 14 synced cars, host-assigned IDs, joiner claim/ack,
+      driver-lease handoff (host always wins when it drives), cars persist
+      after exit, rotation/siren/brake sync, 0.35 m parked reconciliation.
+    * Claim ack now upgrades the joiner's car in place (no duplicate spawn).
+    * Host-authoritative wanted stars (0-6) + joiner crime reports.
+    * Host-authoritative weather and clock.
+    * Host scans around both players and streams nearby traffic/peds/cops at
+      15 Hz; joiner suppresses its own ambient population and mirrors the host.
+
+LEFT TO DO
+----------
+1. engine.rs: send health/death, replace old single-car code with
+   WorldSyncRuntime, spawn Player 2 immediately (no 25-frame ident wait, use a
+   stand-in model when both are on the same protagonist), visibility/anti-hijack
+   watchdog every 15 frames, seat P2 into synced cars.
+2. lib.rs: add "mod world_sync;", use peek_latest(), route packets 7 and 19-24
+   into the inbound world queue, send outbound world packets, send full
+   WorldState (stars/weather) instead of clock-only.
+3. overlay.rs / status: show wanted stars, synced car and ped counts in F9
+   panel, STATUS log and coop-status.json.
+4. coop-bot: update for v4 structs/packets; tests for claim -> lease -> release,
+   crime -> wanted broadcast, batch sizes under MTU.
+5. cargo test --workspace (fix compile errors in world_sync.rs).
+6. Release: bump launcher to v4.2.0, build mod + launcher + packs, push,
+   GitHub release, update Google Drive pack.
+
+NOTE: protocol bumped v3 -> v4, so host and joiner must both update.

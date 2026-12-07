@@ -3,6 +3,8 @@ use crate::PROTOCOL_VERSION;
 const MAGIC: &[u8; 4] = b"LRPC";
 const MAX_STRING_BYTES: usize = 160;
 const MAX_WORN_ITEMS: usize = 48;
+pub const MAX_BATCH_VEHICLES: usize = 16;
+pub const MAX_BATCH_PEDS: usize = 20;
 
 pub const FLAG_ON_FOOT: u32 = 1 << 0;
 pub const FLAG_IN_VEHICLE: u32 = 1 << 1;
@@ -10,7 +12,24 @@ pub const FLAG_AIMING: u32 = 1 << 2;
 pub const FLAG_FIRING: u32 = 1 << 3;
 pub const FLAG_SPRINTING: u32 = 1 << 4;
 pub const FLAG_CROUCHING: u32 = 1 << 5;
+pub const FLAG_DEAD: u32 = 1 << 6;
 pub const FLAG_SIMULATED: u32 = 1 << 31;
+
+pub const VEH_FLAG_ENGINE_ON: u8 = 1 << 0;
+pub const VEH_FLAG_SIREN_ON: u8 = 1 << 1;
+pub const VEH_FLAG_BRAKING: u8 = 1 << 2;
+pub const VEH_FLAG_LIGHTS_ON: u8 = 1 << 3;
+pub const VEH_FLAG_DEAD: u8 = 1 << 4;
+pub const VEH_FLAG_PERSONAL: u8 = 1 << 5;
+
+pub const PED_FLAG_DEAD: u8 = 1 << 0;
+pub const PED_FLAG_IN_VEHICLE: u8 = 1 << 1;
+pub const PED_FLAG_COMBAT: u8 = 1 << 2;
+pub const PED_FLAG_COP: u8 = 1 << 3;
+pub const PED_FLAG_SPRINTING: u8 = 1 << 4;
+
+/// Sentinel `seat_index` meaning the sender ped is NOT seated inside this vehicle.
+pub const SEAT_NONE: i8 = -128;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlayerState {
@@ -24,6 +43,8 @@ pub struct PlayerState {
     pub weapon_hash: u32,
     pub model_key: u64,
     pub char_hash: u32, // 0x072B3FF4 Jason, 0xD058819F Lucia, or 0 for NPC/custom
+    pub health: u16,
+    pub max_health: u16,
 }
 
 impl Default for PlayerState {
@@ -39,6 +60,8 @@ impl Default for PlayerState {
             weapon_hash: 0,
             model_key: 0,
             char_hash: 0,
+            health: 200,
+            max_health: 200,
         }
     }
 }
@@ -48,14 +71,19 @@ pub struct VehicleState {
     pub seq: u32,
     pub tick_ms: u32,
     pub net_id: u32,
+    pub owner_is_joiner: bool,
+    pub lease_epoch: u16,
     pub model_key: u64,
     pub pos: [f32; 3],
     pub vel: [f32; 3],
+    pub rot: [f32; 3],
     pub heading: f32,
     pub speed: f32,
     pub steer: f32,
     pub seat_index: i8,
     pub occupied: bool,
+    pub veh_flags: u8,
+    pub health: u16,
 }
 
 impl Default for VehicleState {
@@ -64,24 +92,99 @@ impl Default for VehicleState {
             seq: 0,
             tick_ms: 0,
             net_id: 1,
+            owner_is_joiner: false,
+            lease_epoch: 0,
+            model_key: 0,
+            pos: [0.0, 0.0, 0.0],
+            vel: [0.0, 0.0, 0.0],
+            rot: [0.0, 0.0, 0.0],
+            heading: 0.0,
+            speed: 0.0,
+            steer: 0.0,
+            seat_index: SEAT_NONE,
+            occupied: false,
+            veh_flags: VEH_FLAG_ENGINE_ON,
+            health: 1000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct NetPedState {
+    pub net_id: u32,
+    pub model_key: u64,
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    pub heading: f32,
+    pub speed: f32,
+    pub health: u16,
+    pub weapon_hash: u32,
+    pub ped_flags: u8,
+    pub veh_net_id: u32,
+    pub seat_index: i8,
+}
+
+impl Default for NetPedState {
+    fn default() -> Self {
+        Self {
+            net_id: 0,
             model_key: 0,
             pos: [0.0, 0.0, 0.0],
             vel: [0.0, 0.0, 0.0],
             heading: 0.0,
             speed: 0.0,
-            steer: 0.0,
-            seat_index: -1,
-            occupied: false,
+            health: 200,
+            weapon_hash: 0,
+            ped_flags: 0,
+            veh_net_id: 0,
+            seat_index: SEAT_NONE,
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct WorldState {
     pub hour: u8,
     pub minute: u8,
     pub second: u8,
     pub weather_hash: u32,
+    pub weather_next_hash: u32,
+    pub weather_blend: f32,
+    pub wanted_stars: u8,
+    pub max_wanted_stars: u8,
+    pub wanted_seq: u32,
+}
+
+impl Default for WorldState {
+    fn default() -> Self {
+        Self {
+            hour: 12,
+            minute: 0,
+            second: 0,
+            weather_hash: 0,
+            weather_next_hash: 0,
+            weather_blend: 0.0,
+            wanted_stars: 0,
+            max_wanted_stars: 5,
+            wanted_seq: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum WorldEvent {
+    /// Joiner committed a crime and local wanted stars escalated above Host's last broadcast.
+    CrimeReport {
+        wanted_stars: u8,
+        pos: [f32; 3],
+    },
+    /// Joiner damaged or destroyed a Host-authoritative world ped or vehicle.
+    EntityDamage {
+        is_vehicle: bool,
+        net_id: u32,
+        new_health: u16,
+        fatal: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -197,6 +300,45 @@ pub enum Packet {
         offset: u32,
         data: Vec<u8>,
     },
+    /// Joiner asks Host for a canonical `net_id` (and optional driver lease) on a vehicle.
+    VehicleClaimRequest {
+        client_temp_id: u32,
+        model_key: u64,
+        pos: [f32; 3],
+        rot: [f32; 3],
+        heading: f32,
+        seat_index: i8,
+        is_personal: bool,
+    },
+    /// Host assigns canonical `net_id` + initial lease state for Joiner's claimed vehicle.
+    VehicleClaimAck {
+        client_temp_id: u32,
+        canonical_net_id: u32,
+        owner_is_joiner: bool,
+        lease_epoch: u16,
+    },
+    /// Bidirectional vehicle seat / driver-lease negotiation (Host resolves conflicts with Host priority).
+    VehicleLeaseUpdate {
+        net_id: u32,
+        request_driver: bool,
+        seat_index: i8,
+        owner_is_joiner: bool,
+        lease_epoch: u16,
+    },
+    /// Host -> Joiner 15 Hz batch of active synced vehicles (parked cars, traffic, police cruisers).
+    VehicleRegistryBatch {
+        seq: u32,
+        tick_ms: u32,
+        vehicles: Vec<VehicleState>,
+    },
+    /// Host -> Joiner 15 Hz batch of active nearby world peds & police officers within AOI.
+    WorldPedsBatch {
+        seq: u32,
+        tick_ms: u32,
+        peds: Vec<NetPedState>,
+    },
+    /// Joiner -> Host authoritative world event (crime heat escalation, entity damage/kill).
+    WorldEvent(WorldEvent),
 }
 
 /// Save chunk payload size: keeps every datagram well under a 1400-byte path MTU.
@@ -279,20 +421,12 @@ impl Packet {
                 buf.extend_from_slice(&s.weapon_hash.to_le_bytes());
                 buf.extend_from_slice(&s.model_key.to_le_bytes());
                 buf.extend_from_slice(&s.char_hash.to_le_bytes());
+                buf.extend_from_slice(&s.health.to_le_bytes());
+                buf.extend_from_slice(&s.max_health.to_le_bytes());
             }
             Packet::VehicleState(v) => {
                 buf.push(6);
-                buf.extend_from_slice(&v.seq.to_le_bytes());
-                buf.extend_from_slice(&v.tick_ms.to_le_bytes());
-                buf.extend_from_slice(&v.net_id.to_le_bytes());
-                buf.extend_from_slice(&v.model_key.to_le_bytes());
-                write_f32_array(&mut buf, &v.pos);
-                write_f32_array(&mut buf, &v.vel);
-                buf.extend_from_slice(&v.heading.to_le_bytes());
-                buf.extend_from_slice(&v.speed.to_le_bytes());
-                buf.extend_from_slice(&v.steer.to_le_bytes());
-                buf.push(v.seat_index as u8);
-                buf.push(u8::from(v.occupied));
+                write_vehicle_state(&mut buf, v);
             }
             Packet::WorldState(w) => {
                 buf.push(7);
@@ -300,6 +434,11 @@ impl Packet {
                 buf.push(w.minute);
                 buf.push(w.second);
                 buf.extend_from_slice(&w.weather_hash.to_le_bytes());
+                buf.extend_from_slice(&w.weather_next_hash.to_le_bytes());
+                buf.extend_from_slice(&w.weather_blend.to_le_bytes());
+                buf.push(w.wanted_stars);
+                buf.push(w.max_wanted_stars);
+                buf.extend_from_slice(&w.wanted_seq.to_le_bytes());
             }
             Packet::Disconnect { reason } => {
                 buf.push(8);
@@ -409,6 +548,96 @@ impl Packet {
                 buf.extend_from_slice(&(n as u16).to_le_bytes());
                 buf.extend_from_slice(&data[..n]);
             }
+            Packet::VehicleClaimRequest {
+                client_temp_id,
+                model_key,
+                pos,
+                rot,
+                heading,
+                seat_index,
+                is_personal,
+            } => {
+                buf.push(19);
+                buf.extend_from_slice(&client_temp_id.to_le_bytes());
+                buf.extend_from_slice(&model_key.to_le_bytes());
+                write_f32_array(&mut buf, pos);
+                write_f32_array(&mut buf, rot);
+                buf.extend_from_slice(&heading.to_le_bytes());
+                buf.push(*seat_index as u8);
+                buf.push(u8::from(*is_personal));
+            }
+            Packet::VehicleClaimAck {
+                client_temp_id,
+                canonical_net_id,
+                owner_is_joiner,
+                lease_epoch,
+            } => {
+                buf.push(20);
+                buf.extend_from_slice(&client_temp_id.to_le_bytes());
+                buf.extend_from_slice(&canonical_net_id.to_le_bytes());
+                buf.push(u8::from(*owner_is_joiner));
+                buf.extend_from_slice(&lease_epoch.to_le_bytes());
+            }
+            Packet::VehicleLeaseUpdate {
+                net_id,
+                request_driver,
+                seat_index,
+                owner_is_joiner,
+                lease_epoch,
+            } => {
+                buf.push(21);
+                buf.extend_from_slice(&net_id.to_le_bytes());
+                buf.push(u8::from(*request_driver));
+                buf.push(*seat_index as u8);
+                buf.push(u8::from(*owner_is_joiner));
+                buf.extend_from_slice(&lease_epoch.to_le_bytes());
+            }
+            Packet::VehicleRegistryBatch {
+                seq,
+                tick_ms,
+                vehicles,
+            } => {
+                buf.push(22);
+                buf.extend_from_slice(&seq.to_le_bytes());
+                buf.extend_from_slice(&tick_ms.to_le_bytes());
+                let n = vehicles.len().min(MAX_BATCH_VEHICLES);
+                buf.push(n as u8);
+                for v in &vehicles[..n] {
+                    write_vehicle_state(&mut buf, v);
+                }
+            }
+            Packet::WorldPedsBatch { seq, tick_ms, peds } => {
+                buf.push(23);
+                buf.extend_from_slice(&seq.to_le_bytes());
+                buf.extend_from_slice(&tick_ms.to_le_bytes());
+                let n = peds.len().min(MAX_BATCH_PEDS);
+                buf.push(n as u8);
+                for p in &peds[..n] {
+                    write_net_ped(&mut buf, p);
+                }
+            }
+            Packet::WorldEvent(ev) => {
+                buf.push(24);
+                match ev {
+                    WorldEvent::CrimeReport { wanted_stars, pos } => {
+                        buf.push(1);
+                        buf.push(*wanted_stars);
+                        write_f32_array(&mut buf, pos);
+                    }
+                    WorldEvent::EntityDamage {
+                        is_vehicle,
+                        net_id,
+                        new_health,
+                        fatal,
+                    } => {
+                        buf.push(2);
+                        buf.push(u8::from(*is_vehicle));
+                        buf.extend_from_slice(&net_id.to_le_bytes());
+                        buf.extend_from_slice(&new_health.to_le_bytes());
+                        buf.push(u8::from(*fatal));
+                    }
+                }
+            }
         }
         buf
     }
@@ -421,10 +650,12 @@ impl Packet {
             return Err(DecodeError::BadMagic);
         }
         let ver = data[4];
-        if ver != PROTOCOL_VERSION {
+        let kind = data[5];
+        // Allow Hello (1) and SaveRequest (15) from older protocol versions to decode so Host
+        // can reply with an explicit Welcome/SaveInfo rejection reason instead of silent timeout!
+        if ver != PROTOCOL_VERSION && kind != 1 && kind != 15 {
             return Err(DecodeError::UnsupportedVersion(ver));
         }
-        let kind = data[5];
         let mut r = Reader::new(&data[6..]);
         match kind {
             1 => Ok(Packet::Hello {
@@ -458,25 +689,20 @@ impl Packet {
                 weapon_hash: r.read_u32()?,
                 model_key: r.read_u64()?,
                 char_hash: r.read_u32()?,
+                health: if r.remaining() >= 4 { r.read_u16()? } else { 200 },
+                max_health: if r.remaining() >= 2 { r.read_u16()? } else { 200 },
             })),
-            6 => Ok(Packet::VehicleState(VehicleState {
-                seq: r.read_u32()?,
-                tick_ms: r.read_u32()?,
-                net_id: r.read_u32()?,
-                model_key: r.read_u64()?,
-                pos: r.read_f32x3()?,
-                vel: r.read_f32x3()?,
-                heading: r.read_f32()?,
-                speed: r.read_f32()?,
-                steer: r.read_f32()?,
-                seat_index: r.read_u8()? as i8,
-                occupied: r.read_u8()? != 0,
-            })),
+            6 => Ok(Packet::VehicleState(read_vehicle_state(&mut r)?)),
             7 => Ok(Packet::WorldState(WorldState {
                 hour: r.read_u8()?,
                 minute: r.read_u8()?,
                 second: r.read_u8()?,
                 weather_hash: r.read_u32()?,
+                weather_next_hash: if r.remaining() >= 4 { r.read_u32()? } else { 0 },
+                weather_blend: if r.remaining() >= 4 { r.read_f32()? } else { 0.0 },
+                wanted_stars: if r.remaining() >= 1 { r.read_u8()? } else { 0 },
+                max_wanted_stars: if r.remaining() >= 1 { r.read_u8()? } else { 5 },
+                wanted_seq: if r.remaining() >= 4 { r.read_u32()? } else { 0 },
             })),
             8 => Ok(Packet::Disconnect {
                 reason: r.read_str()?,
@@ -564,9 +790,147 @@ impl Packet {
                     data: r.take(n)?.to_vec(),
                 })
             }
+            19 => Ok(Packet::VehicleClaimRequest {
+                client_temp_id: r.read_u32()?,
+                model_key: r.read_u64()?,
+                pos: r.read_f32x3()?,
+                rot: r.read_f32x3()?,
+                heading: r.read_f32()?,
+                seat_index: r.read_u8()? as i8,
+                is_personal: r.read_u8()? != 0,
+            }),
+            20 => Ok(Packet::VehicleClaimAck {
+                client_temp_id: r.read_u32()?,
+                canonical_net_id: r.read_u32()?,
+                owner_is_joiner: r.read_u8()? != 0,
+                lease_epoch: r.read_u16()?,
+            }),
+            21 => Ok(Packet::VehicleLeaseUpdate {
+                net_id: r.read_u32()?,
+                request_driver: r.read_u8()? != 0,
+                seat_index: r.read_u8()? as i8,
+                owner_is_joiner: r.read_u8()? != 0,
+                lease_epoch: r.read_u16()?,
+            }),
+            22 => {
+                let seq = r.read_u32()?;
+                let tick_ms = r.read_u32()?;
+                let count = r.read_u8()? as usize;
+                if count > MAX_BATCH_VEHICLES {
+                    return Err(DecodeError::TooManyItems(count));
+                }
+                let mut vehicles = Vec::with_capacity(count);
+                for _ in 0..count {
+                    vehicles.push(read_vehicle_state(&mut r)?);
+                }
+                Ok(Packet::VehicleRegistryBatch {
+                    seq,
+                    tick_ms,
+                    vehicles,
+                })
+            }
+            23 => {
+                let seq = r.read_u32()?;
+                let tick_ms = r.read_u32()?;
+                let count = r.read_u8()? as usize;
+                if count > MAX_BATCH_PEDS {
+                    return Err(DecodeError::TooManyItems(count));
+                }
+                let mut peds = Vec::with_capacity(count);
+                for _ in 0..count {
+                    peds.push(read_net_ped(&mut r)?);
+                }
+                Ok(Packet::WorldPedsBatch { seq, tick_ms, peds })
+            }
+            24 => {
+                let sub = r.read_u8()?;
+                match sub {
+                    1 => Ok(Packet::WorldEvent(WorldEvent::CrimeReport {
+                        wanted_stars: r.read_u8()?,
+                        pos: r.read_f32x3()?,
+                    })),
+                    2 => Ok(Packet::WorldEvent(WorldEvent::EntityDamage {
+                        is_vehicle: r.read_u8()? != 0,
+                        net_id: r.read_u32()?,
+                        new_health: r.read_u16()?,
+                        fatal: r.read_u8()? != 0,
+                    })),
+                    other => Err(DecodeError::UnknownKind(other)),
+                }
+            }
             other => Err(DecodeError::UnknownKind(other)),
         }
     }
+}
+
+fn write_vehicle_state(buf: &mut Vec<u8>, v: &VehicleState) {
+    buf.extend_from_slice(&v.seq.to_le_bytes());
+    buf.extend_from_slice(&v.tick_ms.to_le_bytes());
+    buf.extend_from_slice(&v.net_id.to_le_bytes());
+    buf.push(u8::from(v.owner_is_joiner));
+    buf.extend_from_slice(&v.lease_epoch.to_le_bytes());
+    buf.extend_from_slice(&v.model_key.to_le_bytes());
+    write_f32_array(buf, &v.pos);
+    write_f32_array(buf, &v.vel);
+    write_f32_array(buf, &v.rot);
+    buf.extend_from_slice(&v.heading.to_le_bytes());
+    buf.extend_from_slice(&v.speed.to_le_bytes());
+    buf.extend_from_slice(&v.steer.to_le_bytes());
+    buf.push(v.seat_index as u8);
+    buf.push(u8::from(v.occupied));
+    buf.push(v.veh_flags);
+    buf.extend_from_slice(&v.health.to_le_bytes());
+}
+
+fn read_vehicle_state(r: &mut Reader<'_>) -> Result<VehicleState, DecodeError> {
+    Ok(VehicleState {
+        seq: r.read_u32()?,
+        tick_ms: r.read_u32()?,
+        net_id: r.read_u32()?,
+        owner_is_joiner: r.read_u8()? != 0,
+        lease_epoch: r.read_u16()?,
+        model_key: r.read_u64()?,
+        pos: r.read_f32x3()?,
+        vel: r.read_f32x3()?,
+        rot: r.read_f32x3()?,
+        heading: r.read_f32()?,
+        speed: r.read_f32()?,
+        steer: r.read_f32()?,
+        seat_index: r.read_u8()? as i8,
+        occupied: r.read_u8()? != 0,
+        veh_flags: r.read_u8()?,
+        health: r.read_u16()?,
+    })
+}
+
+fn write_net_ped(buf: &mut Vec<u8>, p: &NetPedState) {
+    buf.extend_from_slice(&p.net_id.to_le_bytes());
+    buf.extend_from_slice(&p.model_key.to_le_bytes());
+    write_f32_array(buf, &p.pos);
+    write_f32_array(buf, &p.vel);
+    buf.extend_from_slice(&p.heading.to_le_bytes());
+    buf.extend_from_slice(&p.speed.to_le_bytes());
+    buf.extend_from_slice(&p.health.to_le_bytes());
+    buf.extend_from_slice(&p.weapon_hash.to_le_bytes());
+    buf.push(p.ped_flags);
+    buf.extend_from_slice(&p.veh_net_id.to_le_bytes());
+    buf.push(p.seat_index as u8);
+}
+
+fn read_net_ped(r: &mut Reader<'_>) -> Result<NetPedState, DecodeError> {
+    Ok(NetPedState {
+        net_id: r.read_u32()?,
+        model_key: r.read_u64()?,
+        pos: r.read_f32x3()?,
+        vel: r.read_f32x3()?,
+        heading: r.read_f32()?,
+        speed: r.read_f32()?,
+        health: r.read_u16()?,
+        weapon_hash: r.read_u32()?,
+        ped_flags: r.read_u8()?,
+        veh_net_id: r.read_u32()?,
+        seat_index: r.read_u8()? as i8,
+    })
 }
 
 fn write_str(buf: &mut Vec<u8>, s: &str) {
@@ -724,11 +1088,93 @@ mod tests {
                 snapshot_id: 7,
                 offset: 4096,
             },
+            Packet::WorldState(WorldState {
+                hour: 21,
+                minute: 45,
+                second: 12,
+                weather_hash: 0x36A8_3D84,
+                weather_next_hash: 0x97AA_0A79,
+                weather_blend: 0.42,
+                wanted_stars: 3,
+                max_wanted_stars: 5,
+                wanted_seq: 9,
+            }),
+            Packet::VehicleClaimRequest {
+                client_temp_id: 0x4000_0005,
+                model_key: model_key("comet7"),
+                pos: [-2090.0, -5440.0, 5.2],
+                rot: [0.02, -0.01, 1.57],
+                heading: 1.57,
+                seat_index: -1,
+                is_personal: true,
+            },
+            Packet::VehicleClaimAck {
+                client_temp_id: 0x4000_0005,
+                canonical_net_id: 12,
+                owner_is_joiner: true,
+                lease_epoch: 1,
+            },
+            Packet::VehicleLeaseUpdate {
+                net_id: 12,
+                request_driver: false,
+                seat_index: SEAT_NONE,
+                owner_is_joiner: false,
+                lease_epoch: 2,
+            },
+            Packet::VehicleRegistryBatch {
+                seq: 88,
+                tick_ms: 14_000,
+                vehicles: vec![VehicleState {
+                    seq: 88,
+                    tick_ms: 14_000,
+                    net_id: 12,
+                    owner_is_joiner: false,
+                    lease_epoch: 2,
+                    model_key: model_key("police"),
+                    pos: [-2100.0, -5450.0, 5.0],
+                    vel: [12.0, 4.0, 0.0],
+                    rot: [0.01, 0.0, 0.8],
+                    heading: 0.8,
+                    speed: 12.6,
+                    steer: -0.15,
+                    seat_index: -1,
+                    occupied: true,
+                    veh_flags: VEH_FLAG_ENGINE_ON | VEH_FLAG_SIREN_ON | VEH_FLAG_LIGHTS_ON,
+                    health: 950,
+                }],
+            },
+            Packet::WorldPedsBatch {
+                seq: 89,
+                tick_ms: 14_050,
+                peds: vec![NetPedState {
+                    net_id: 101,
+                    model_key: model_key("s_m_y_cop_01"),
+                    pos: [-2102.0, -5452.0, 5.1],
+                    vel: [2.1, 1.0, 0.0],
+                    heading: 0.9,
+                    speed: 2.3,
+                    health: 200,
+                    weapon_hash: 0x1B06_D571,
+                    ped_flags: PED_FLAG_COP | PED_FLAG_COMBAT,
+                    veh_net_id: 0,
+                    seat_index: SEAT_NONE,
+                }],
+            },
+            Packet::WorldEvent(WorldEvent::CrimeReport {
+                wanted_stars: 4,
+                pos: [-2095.0, -5460.0, 5.2],
+            }),
+            Packet::WorldEvent(WorldEvent::EntityDamage {
+                is_vehicle: false,
+                net_id: 101,
+                new_health: 0,
+                fatal: true,
+            }),
         ];
 
         for pkt in cases {
             let bytes = pkt.encode();
-            assert!(bytes.len() < 1024);
+            assert!(bytes.len() < 1200, "datagram {} bytes", bytes.len());
             let decoded = Packet::decode(&bytes).expect("decode failed");
             assert_eq!(pkt, decoded);
         }

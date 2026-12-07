@@ -11,6 +11,71 @@ pub const VEH_ID_RECEIVER_OWNED: u32 = 0x8000_0000;
 pub const VEH_ID_LEGACY: u32 = 1;
 /// First id a player hands out for its own vehicles (never the legacy id).
 pub const VEH_ID_FIRST: u32 = 2;
+/// Temporary client-side claim IDs allocated by a Joiner while waiting for `VehicleClaimAck`.
+pub const VEH_ID_TEMP_MASK: u32 = 0x4000_0000;
+
+/// Host-priority resolution when a Joiner asks to drive (or release) a synced vehicle.
+/// Returns `(new_owner_is_joiner, new_lease_epoch)`.
+pub fn resolve_vehicle_lease(
+    host_is_driving_this_car: bool,
+    cur_owner_is_joiner: bool,
+    cur_epoch: u16,
+    joiner_requests_driver: bool,
+    joiner_seat: i8,
+) -> (bool, u16) {
+    let want_joiner = joiner_requests_driver && joiner_seat == -1 && !host_is_driving_this_car;
+    if want_joiner != cur_owner_is_joiner {
+        (want_joiner, cur_epoch.wrapping_add(1))
+    } else {
+        (cur_owner_is_joiner, cur_epoch)
+    }
+}
+
+/// Returns true if an incoming `VehicleState` snapshot has authority over a synced car on the
+/// receiving peer. Host-priority rule:
+/// - If `local_is_host`: only accept physics from Joiner when `owner_is_joiner` is true AND
+///   `pkt_epoch == authoritative_epoch` AND Host is not currently driving it!
+/// - If `!local_is_host` (Joiner): accept Host physics whenever `pkt_epoch > local_epoch`, or
+///   when `!local_owns_lease`!
+pub fn accepts_vehicle_authority(
+    local_is_host: bool,
+    host_is_driving_locally: bool,
+    authoritative_owner_is_joiner: bool,
+    authoritative_epoch: u16,
+    pkt_owner_is_joiner: bool,
+    pkt_epoch: u16,
+) -> bool {
+    if local_is_host {
+        !host_is_driving_locally
+            && authoritative_owner_is_joiner
+            && pkt_owner_is_joiner
+            && pkt_epoch == authoritative_epoch
+    } else {
+        let diff = pkt_epoch.wrapping_sub(authoritative_epoch) as i16;
+        if diff < 0 {
+            false
+        } else {
+            diff > 0 || !authoritative_owner_is_joiner || !pkt_owner_is_joiner
+        }
+    }
+}
+
+/// Host-authoritative wanted star resolution when Joiner reports a crime escalation.
+/// Returns `Some((new_stars, next_seq))` when canonical stars changed.
+pub fn resolve_host_wanted_from_crime(
+    host_stars: u8,
+    max_stars: u8,
+    reported_stars: u8,
+    cur_seq: u32,
+) -> Option<(u8, u32)> {
+    let cap = max_stars.min(6);
+    let target = reported_stars.min(cap);
+    if target > host_stars {
+        Some((target, cur_seq.wrapping_add(1)))
+    } else {
+        None
+    }
+}
 
 /// Seconds in one in-game day.
 const DAY_SECS: i32 = 24 * 60 * 60;
@@ -140,5 +205,24 @@ mod tests {
         // Zero hold acts at once.
         let mut z = Debounce::new();
         assert!(z.update(5u8, 3, 0));
+    }
+
+    #[test]
+    fn host_priority_vehicle_lease_and_wanted_resolution() {
+        assert_eq!(resolve_vehicle_lease(false, false, 0, true, -1), (true, 1));
+        assert_eq!(resolve_vehicle_lease(true, true, 1, true, -1), (false, 2));
+        assert_eq!(resolve_vehicle_lease(false, true, 5, false, 0), (false, 6));
+
+        assert!(!accepts_vehicle_authority(true, false, false, 2, true, 1));
+        assert!(accepts_vehicle_authority(true, false, true, 3, true, 3));
+        assert!(accepts_vehicle_authority(false, false, true, 3, false, 4));
+        // Stale pre-lease packet from Host must NOT revoke Joiner's active lease
+        assert!(!accepts_vehicle_authority(false, false, true, 2, false, 1));
+        // Host passenger packet at same epoch must NOT override Joiner's driving physics
+        assert!(!accepts_vehicle_authority(false, false, true, 2, true, 2));
+
+        assert_eq!(resolve_host_wanted_from_crime(0, 5, 3, 10), Some((3, 11)));
+        assert_eq!(resolve_host_wanted_from_crime(4, 5, 2, 11), None);
+        assert_eq!(resolve_host_wanted_from_crime(2, 5, 6, 11), Some((5, 12)));
     }
 }

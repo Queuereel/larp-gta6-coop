@@ -3,7 +3,7 @@ use std::ffi::c_void;
 
 /// RAGE 9 16-byte entity handle (2 x 64-bit cells). All-zero = invalid/none.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Entity {
     pub a: u64,
     pub b: u64,
@@ -85,6 +85,8 @@ pub mod id {
     pub const PLAYER_PED_ID: u64 = 0x6471_F11F_F69D_8A77;
     pub const GET_PLAYER_INDEX: u64 = 0x26A8_372B_B81C_7A4F;
     pub const CHANGE_PLAYER_PED: u64 = 0x0AB7_68C9_0340_657C;
+    pub const GET_PLAYERS_LAST_VEHICLE: u64 = 0xF4F4_E615_D069_188D;
+    pub const IS_PLAYER_DEAD: u64 = 0x9867_0C68_D163_C034;
     pub const GET_FRAME_COUNT: u64 = 0x030E_FF3E_8820_56A7;
     pub const GET_ID_OF_THIS_THREAD: u64 = 0x9410_969F_AAAD_A3CB;
 
@@ -121,6 +123,14 @@ pub mod id {
     pub const FREEZE_ENTITY_POSITION: u64 = 0x294E_68AB_8261_0485;
     pub const SET_ENTITY_COLLISION: u64 = 0xF6BA_C473_0990_7DF6;
     pub const SET_ENTITY_VISIBLE: u64 = 0x37B2_7ED0_E86B_4B03;
+    pub const SET_ENTITY_ALPHA: u64 = 0xE261_8458_F208_96D4;
+    pub const RESET_ENTITY_ALPHA: u64 = 0xB886_2654_8BB4_610B;
+    pub const GET_ENTITY_ROTATION: u64 = 0x3CD3_4B70_1F63_5079;
+    pub const SET_ENTITY_ROTATION: u64 = 0x0121_BBE1_6337_CEB2;
+    pub const GET_ENTITY_HEALTH: u64 = 0x158C_3F08_7DC9_7878;
+    pub const GET_ENTITY_MAX_HEALTH: u64 = 0x92E8_F3C3_EA28_A89F;
+    pub const SET_ENTITY_HEALTH: u64 = 0x7420_54EA_53D8_9812;
+    pub const IS_ENTITY_DEAD: u64 = 0x18AF_B445_82A4_E077;
 
     // Streaming & Async Create
     pub const REQUEST_MODEL: u64 = 0x9DB9_03CF_05D7_01C5;
@@ -131,6 +141,10 @@ pub mod id {
 
     // Ped & Tasks & Weapons
     pub const DELETE_PED: u64 = 0x066C_9A3A_33F1_0EBF;
+    pub const IS_PED_DEAD_OR_DYING: u64 = 0x7736_AFC7_CCE8_2124;
+    pub const GET_CLOSEST_PED: u64 = 0x5880_7E9B_3CC5_4789;
+    pub const SET_PED_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x20E1_0293_D13A_DD21;
+    pub const SET_CREATE_RANDOM_COPS: u64 = 0xFDB2_AC92_EFD1_974D;
     pub const SET_BLOCKING_OF_NON_TEMPORARY_EVENTS: u64 = 0x9268_240B_6075_56B2;
     pub const SET_PED_KEEP_TASK: u64 = 0xF043_FD10_68E2_C789;
     pub const SET_PED_FLEE_ATTRIBUTES: u64 = 0x8371_2836_8F5D_2EEC;
@@ -150,6 +164,14 @@ pub mod id {
     pub const SET_VEHICLE_ENGINE_ON: u64 = 0x3465_D187_49B3_05EB;
     pub const SET_VEHICLE_DOORS_LOCKED: u64 = 0xF8A2_AA26_6908_7595;
     pub const SET_VEHICLE_STEER_BIAS: u64 = 0x1611_B03C_7B25_51EE;
+    pub const SET_VEHICLE_SIREN: u64 = 0x1B91_07B9_A2DD_FF65;
+    pub const IS_VEHICLE_SIREN_ON: u64 = 0x2BD8_340A_7E06_12F6;
+    pub const SET_VEHICLE_LIGHTS: u64 = 0x6AD3_5182_9D60_F5F1;
+    pub const SET_VEHICLE_BRAKE_LIGHTS: u64 = 0x50DA_6AD7_E069_1AF6;
+    pub const GET_CLOSEST_VEHICLE: u64 = 0xC9BA_E7E4_AD0B_A2FC;
+    pub const SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x03D8_4ECC_9F9C_8B14;
+    pub const SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x6F1E_15F3_E06E_2BBB;
+    pub const SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0xC729_E2B5_0120_5689;
     pub const TASK_LEAVE_ANY_VEHICLE: u64 = 0xC090_DDB8_AFB2_AB20;
 
     // Map Blips
@@ -162,11 +184,21 @@ pub mod id {
     pub const SET_BLIP_SCALE: u64 = 0x84D0_5DA8_2C78_BBE9;
     pub const BLIP_ADD_MODIFIER: u64 = 0x40E9_21D0_99D2_C9B5;
 
-    // World Clock
+    // World Clock, Weather & Wanted Level (verified in game_scarlett_master.exe)
     pub const GET_CLOCK_HOURS: u64 = 0x3D4E_6E66_37D3_0DF7;
     pub const GET_CLOCK_MINUTES: u64 = 0x47DC_2440_B1E9_DDCE;
     pub const GET_CLOCK_SECONDS: u64 = 0x9D4A_0F7F_49EF_E541;
     pub const SET_CLOCK_TIME: u64 = 0x04D2_1127_C5AD_3A60;
+
+    pub const GET_PREV_WEATHER_TYPE_HASH_NAME: u64 = 0x4358_CD16_B414_BD51;
+    pub const GET_WEATHER_TYPE_TRANSITION: u64 = 0xCBD0_EB0D_F539_864D;
+    pub const SET_WEATHER_TYPE_TRANSITION: u64 = 0x5E21_92A2_05C1_C357;
+    pub const CLEAR_OVERRIDE_WEATHER: u64 = 0x9001_C33C_7F5C_670E;
+
+    pub const GET_PED_WANTED_LEVEL: u64 = 0xF674_0262_543A_CD06;
+    pub const SET_PED_WANTED_LEVEL: u64 = 0x88C9_7E5E_37D8_2C5F;
+    pub const GET_MAX_WANTED_LEVEL: u64 = 0x1D48_67B5_2FB3_052E;
+    pub const SET_MAX_WANTED_LEVEL: u64 = 0x11DC_91E6_D75B_42D3;
 }
 
 pub struct NativeTable {
@@ -669,6 +701,233 @@ impl NativeTable {
 
     pub fn set_clock_time(&self, h: u8, m: u8, s: u8) {
         let _ = self.call(id::SET_CLOCK_TIME, &[h as u64, m as u64, s as u64, 0]);
+    }
+
+    pub fn is_ped_ready_to_render(&self, ped: Entity) -> bool {
+        if !ped.is_valid() {
+            return false;
+        }
+        self.call(id::IS_PED_READY_TO_RENDER, &[ped.a, ped.b])
+            .map(|r| (r[0] & 0xFF) != 0)
+            .unwrap_or(true)
+    }
+
+    pub fn set_entity_alpha(&self, e: Entity, alpha: u8) {
+        let _ = self.call(id::SET_ENTITY_ALPHA, &[e.a, e.b, alpha as u64, 0]);
+    }
+
+    pub fn reset_entity_alpha(&self, e: Entity) {
+        let _ = self.call(id::RESET_ENTITY_ALPHA, &[e.a, e.b]);
+    }
+
+    pub fn get_entity_rotation(&self, e: Entity) -> Option<Vec3> {
+        self.call(id::GET_ENTITY_ROTATION, &[e.a, e.b, 2])
+            .map(|r| Vec3::from_cells(&r))
+    }
+
+    pub fn set_entity_rotation(&self, e: Entity, rot_rad: Vec3, update_physics: bool) {
+        let r = rot_rad.cells();
+        let _ = self.call(
+            id::SET_ENTITY_ROTATION,
+            &[e.a, e.b, r[0], r[1], 2, u64::from(update_physics)],
+        );
+    }
+
+    pub fn get_entity_health(&self, e: Entity) -> i32 {
+        self.call(id::GET_ENTITY_HEALTH, &[e.a, e.b])
+            .map(|r| r[0] as i32)
+            .unwrap_or(0)
+    }
+
+    pub fn get_entity_max_health(&self, e: Entity) -> i32 {
+        self.call(id::GET_ENTITY_MAX_HEALTH, &[e.a, e.b])
+            .map(|r| r[0] as i32)
+            .unwrap_or(200)
+    }
+
+    pub fn set_entity_health(&self, e: Entity, health: i32) {
+        let _ = self.call(
+            id::SET_ENTITY_HEALTH,
+            &[e.a, e.b, (health as u32) as u64, 0, 0, 0, 0],
+        );
+    }
+
+    pub fn is_entity_dead(&self, e: Entity) -> bool {
+        if !e.is_valid() {
+            return true;
+        }
+        self.call(id::IS_ENTITY_DEAD, &[e.a, e.b, 0])
+            .map(|r| (r[0] & 0xFF) != 0)
+            .unwrap_or(false)
+    }
+
+    pub fn is_ped_dead_or_dying(&self, ped: Entity) -> bool {
+        if !ped.is_valid() {
+            return true;
+        }
+        self.call(id::IS_PED_DEAD_OR_DYING, &[ped.a, ped.b, 1])
+            .map(|r| (r[0] & 0xFF) != 0)
+            .unwrap_or(false)
+    }
+
+    pub fn is_player_dead(&self) -> bool {
+        let pidx = (self.get_player_index() as u8) as u64;
+        self.call(id::IS_PLAYER_DEAD, &[pidx])
+            .map(|r| (r[0] & 0xFF) != 0)
+            .unwrap_or(false)
+    }
+
+    pub fn get_players_last_vehicle(&self) -> Entity {
+        self.call(id::GET_PLAYERS_LAST_VEHICLE, &[])
+            .map(|r| Entity { a: r[0], b: r[1] })
+            .unwrap_or(Entity::NONE)
+    }
+
+    pub fn delete_entity(&self, mut e: Entity) {
+        if !e.is_valid() {
+            return;
+        }
+        let ptr = &mut e as *mut Entity as usize as u64;
+        let _ = self.call(id::DELETE_ENTITY, &[ptr]);
+    }
+
+    pub fn set_vehicle_siren(&self, veh: Entity, on: bool) {
+        let _ = self.call(id::SET_VEHICLE_SIREN, &[veh.a, veh.b, u64::from(on)]);
+    }
+
+    pub fn is_vehicle_siren_on(&self, veh: Entity) -> bool {
+        self.call(id::IS_VEHICLE_SIREN_ON, &[veh.a, veh.b])
+            .map(|r| (r[0] & 0xFF) != 0)
+            .unwrap_or(false)
+    }
+
+    pub fn set_vehicle_brake_lights(&self, veh: Entity, on: bool) {
+        let _ = self.call(id::SET_VEHICLE_BRAKE_LIGHTS, &[veh.a, veh.b, u64::from(on)]);
+    }
+
+    pub fn set_vehicle_lights(&self, veh: Entity, state: i32) {
+        let _ = self.call(id::SET_VEHICLE_LIGHTS, &[veh.a, veh.b, (state as u32) as u64]);
+    }
+
+    pub fn get_ped_wanted_level(&self, ped: Entity) -> u8 {
+        if !ped.is_valid() {
+            return 0;
+        }
+        self.call(id::GET_PED_WANTED_LEVEL, &[ped.a, ped.b])
+            .map(|r| (r[0] as i32).clamp(0, 6) as u8)
+            .unwrap_or(0)
+    }
+
+    pub fn set_ped_wanted_level(&self, ped: Entity, stars: u8) {
+        if !ped.is_valid() {
+            return;
+        }
+        let _ = self.call(
+            id::SET_PED_WANTED_LEVEL,
+            &[ped.a, ped.b, (stars.min(6)) as u64],
+        );
+    }
+
+    pub fn get_max_wanted_level(&self) -> u8 {
+        self.call(id::GET_MAX_WANTED_LEVEL, &[])
+            .map(|r| (r[0] as i32).clamp(0, 6) as u8)
+            .unwrap_or(5)
+    }
+
+    pub fn set_max_wanted_level(&self, stars: u8) {
+        let _ = self.call(id::SET_MAX_WANTED_LEVEL, &[(stars.min(6)) as u64]);
+    }
+
+    pub fn get_weather_state(&self) -> (u32, u32, f32) {
+        let mut w1: u64 = 0;
+        let mut w2: u64 = 0;
+        let mut pct_bits: u64 = 0;
+        let ok = self
+            .call(
+                id::GET_WEATHER_TYPE_TRANSITION,
+                &[
+                    &mut w1 as *mut u64 as usize as u64,
+                    &mut w2 as *mut u64 as usize as u64,
+                    &mut pct_bits as *mut u64 as usize as u64,
+                ],
+            )
+            .is_some();
+        if ok && (w1 as u32) != 0 {
+            let pct = f32::from_bits(pct_bits as u32).clamp(0.0, 1.0);
+            return (w1 as u32, w2 as u32, pct);
+        }
+        let prev = self
+            .call(id::GET_PREV_WEATHER_TYPE_HASH_NAME, &[])
+            .map(|r| r[0] as u32)
+            .unwrap_or(0);
+        (prev, prev, 0.0)
+    }
+
+    pub fn set_weather_state(&self, w1_hash: u32, w2_hash: u32, pct: f32) {
+        if w1_hash == 0 {
+            return;
+        }
+        let w2 = if w2_hash != 0 { w2_hash } else { w1_hash };
+        let _ = self.call(id::CLEAR_OVERRIDE_WEATHER, &[]);
+        let _ = self.call(
+            id::SET_WEATHER_TYPE_TRANSITION,
+            &[
+                w1_hash as u64,
+                w2 as u64,
+                pct.clamp(0.0, 1.0).to_bits() as u64,
+                1,
+            ],
+        );
+    }
+
+    pub fn suppress_ambient_population_this_frame(&self, suppress_cops: bool) {
+        let zero = 0.0f32.to_bits() as u64;
+        let _ = self.call(id::SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, &[zero]);
+        let _ = self.call(id::SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, &[zero]);
+        let _ = self.call(id::SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, &[zero]);
+        let _ = self.call(id::SET_PED_DENSITY_MULTIPLIER_THIS_FRAME, &[zero]);
+        if suppress_cops {
+            let _ = self.call(id::SET_CREATE_RANDOM_COPS, &[0]);
+        }
+    }
+
+    pub fn get_closest_vehicle(&self, pos: Vec3, radius: f32, flags: i32) -> Entity {
+        let p = pos.cells();
+        self.call(
+            id::GET_CLOSEST_VEHICLE,
+            &[p[0], p[1], radius.to_bits() as u64, 0, (flags as u32) as u64],
+        )
+        .map(|r| Entity { a: r[0], b: r[1] })
+        .unwrap_or(Entity::NONE)
+    }
+
+    pub fn get_closest_ped(&self, pos: Vec3, radius: f32) -> Entity {
+        let p = pos.cells();
+        let mut out = Entity::NONE;
+        let out_ptr = &mut out as *mut Entity as usize as u64;
+        let ok = self
+            .call(
+                id::GET_CLOSEST_PED,
+                &[
+                    p[0],
+                    p[1],
+                    radius.to_bits() as u64,
+                    1,
+                    1,
+                    out_ptr,
+                    0,
+                    1,
+                    0,
+                    (-1i32 as u32) as u64,
+                ],
+            )
+            .map(|r| (r[0] & 0xFF) != 0)
+            .unwrap_or(false);
+        if ok {
+            out
+        } else {
+            Entity::NONE
+        }
     }
 
     pub fn blip_add_for_coords(&self, style: u32, pos: Vec3) -> i32 {

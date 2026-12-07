@@ -9,8 +9,8 @@ pub mod upnp;
 /// First 16 hex chars of GTA VI Xbox Series v1.0.2.1 (`game_scarlett_master.exe`) SHA-256.
 pub const EXPECTED_GAME_HASH_PREFIX: &str = "b99f876b74d4a77f";
 
-/// Wire protocol version 3 (Jason/Lucia char_hash, OutfitSync clothes, Host-Authoritative PeerSaveRestore).
-pub const PROTOCOL_VERSION: u8 = 3;
+/// Wire protocol version 4 (Host-priority P2P: NetVehicle leases, Wanted stars, Weather, WorldPeds & Traffic batches).
+pub const PROTOCOL_VERSION: u8 = 4;
 
 /// Default UDP port for P2P co-op.
 pub const DEFAULT_PORT: u16 = 27960;

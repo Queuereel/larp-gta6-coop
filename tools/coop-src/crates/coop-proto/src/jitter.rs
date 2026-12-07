@@ -52,6 +52,9 @@ pub struct PlayoutBuffer<T: Snapshot> {
     offset_ms: Option<f64>,
     /// Smoothed time between fresh snapshots on the sender.
     interval_ms: f32,
+    /// Fast-attack / slow-decay envelope of sender frame intervals so occasional frame spikes
+    /// do not push playout into constant extrapolation.
+    peak_interval_ms: f32,
     stale_in_row: u32,
     pub jitter_ms: f32,
     pub total_received: u64,
@@ -74,6 +77,7 @@ impl<T: Snapshot> PlayoutBuffer<T> {
             last_arrival_ms: None,
             offset_ms: None,
             interval_ms: 33.0,
+            peak_interval_ms: 33.0,
             stale_in_row: 0,
             jitter_ms: 0.0,
             total_received: 0,
@@ -95,7 +99,8 @@ impl<T: Snapshot> PlayoutBuffer<T> {
     }
 
     pub fn effective_delay_ms(&self) -> u64 {
-        let d = self.interval_ms as f64 * 1.5 + self.jitter_ms as f64 * 2.5 + 8.0;
+        let eff_interval = (self.interval_ms * 1.6).max(self.peak_interval_ms * 1.15);
+        let d = eff_interval as f64 + self.jitter_ms as f64 * 2.5 + 10.0;
         d.clamp(self.min_delay_ms, self.max_delay_ms).round() as u64
     }
 
@@ -111,8 +116,15 @@ impl<T: Snapshot> PlayoutBuffer<T> {
         self.last_arrival_ms = None;
         self.offset_ms = None;
         self.interval_ms = 33.0;
+        self.peak_interval_ms = 33.0;
         self.stale_in_row = 0;
         self.jitter_ms = 0.0;
+    }
+
+    /// Read-only peek of the newest snapshot without advancing playout counters or draining samples.
+    /// Used by the network/UI status thread so ONLY the game script thread drives `sample()`.
+    pub fn peek_latest(&self) -> Option<T> {
+        self.samples.last().map(|s| s.state.clone())
     }
 
     pub fn buffered_count(&self) -> usize {
@@ -187,6 +199,11 @@ impl<T: Snapshot> PlayoutBuffer<T> {
                     // real send rate; learning from them would add delay once moving again.
                     if sender_diff <= MAX_LEARNED_INTERVAL_MS {
                         self.interval_ms += (sender_diff - self.interval_ms) * 0.2;
+                        if sender_diff > self.peak_interval_ms {
+                            self.peak_interval_ms += (sender_diff - self.peak_interval_ms) * 0.45;
+                        } else {
+                            self.peak_interval_ms += (sender_diff - self.peak_interval_ms) * 0.04;
+                        }
                     }
                 }
             }
@@ -367,6 +384,8 @@ fn lerp_player_state(a: &PlayerState, b: &PlayerState, t: f32) -> PlayerState {
         weapon_hash: b.weapon_hash,
         model_key: b.model_key,
         char_hash: b.char_hash,
+        health: b.health,
+        max_health: b.max_health,
     }
 }
 
@@ -375,14 +394,23 @@ fn lerp_vehicle_state(a: &VehicleState, b: &VehicleState, t: f32) -> VehicleStat
         seq: b.seq,
         tick_ms: b.tick_ms,
         net_id: b.net_id,
+        owner_is_joiner: b.owner_is_joiner,
+        lease_epoch: b.lease_epoch,
         model_key: b.model_key,
         pos: lerp_vec3(a.pos, b.pos, t),
         vel: lerp_vec3(a.vel, b.vel, t),
+        rot: [
+            lerp_angle_rad(a.rot[0], b.rot[0], t),
+            lerp_angle_rad(a.rot[1], b.rot[1], t),
+            lerp_angle_rad(a.rot[2], b.rot[2], t),
+        ],
         heading: lerp_angle_rad(a.heading, b.heading, t),
         speed: lerp_f32(a.speed, b.speed, t),
         steer: lerp_f32(a.steer, b.steer, t),
         seat_index: b.seat_index,
         occupied: b.occupied,
+        veh_flags: b.veh_flags,
+        health: b.health,
     }
 }
 
