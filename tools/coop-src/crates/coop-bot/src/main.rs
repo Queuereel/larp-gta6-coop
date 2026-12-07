@@ -14,6 +14,7 @@ use std::env;
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::process;
 use std::time::{Duration, Instant};
+mod host_sim;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BotMode {
@@ -36,6 +37,7 @@ fn main() {
         "--ping" => cmd_ping(&args[1..]),
         "--bot" => cmd_bot(&args[1..]),
         "--serve-echo" => cmd_serve_echo(&args[1..]),
+        "--host-sim" => host_sim::run(&args[1..]),
         "--fetch-host-save" => cmd_fetch_host_save(&args[1..]),
         "--serve-save" => cmd_serve_save(&args[1..]),
         other => {
@@ -409,6 +411,11 @@ fn cmd_bot(args: &[String]) -> i32 {
         weapon_loadout_idx: 0,
         storage_items_count: 4,
         storage_summary: "Basic Weapon Loadout, Personal Trunk Stash, Gold Watch, Medkit".to_string(),
+        // --health N: report N of 170 as the bot's health (0 = unknown, the default), so a
+        // host's save of the joiner's health can be tested.
+        health: get_opt(args, "--health").and_then(|s| s.parse().ok()).unwrap_or(0),
+        max_health: if get_opt(args, "--health").is_some() { 170 } else { 0 },
+        ..ProfileSync::default()
     };
 
     let mut sim = NetSim::new(latency_ms, jitter_ms, loss_pct);
@@ -426,6 +433,7 @@ fn cmd_bot(args: &[String]) -> i32 {
     let mut host_name = String::new();
     let mut host_hash = String::new();
     let mut host_profile: Option<ProfileSync> = None;
+    let mut last_world_print: Option<Instant> = None;
     let mut last_rx = started;
     let mut rtt_ms: Option<f32> = None;
     let mut tx_total: u64 = 0;
@@ -513,6 +521,19 @@ fn cmd_bot(args: &[String]) -> i32 {
                         last_rx = now;
                         rx_total += 1;
                         host_profile = Some(pr);
+                    }
+                    Ok(Packet::WorldState(w)) => {
+                        last_rx = now;
+                        rx_total += 1;
+                        // Print the host's world now and then (it arrives every second).
+                        if last_world_print.map_or(true, |t: Instant| now.duration_since(t) >= Duration::from_secs(10)) {
+                            last_world_print = Some(now);
+                            println!(
+                                "[WORLD] {:02}:{:02}:{:02} date {}/{}/{} season 0x{:08X}:0x{:08X} weather 0x{:08X} -> 0x{:08X} {:.0}%",
+                                w.hour, w.minute, w.second, w.day, w.month, w.year, w.season, w.season_sub,
+                                w.weather_hash, w.weather_next, w.weather_blend as f32 / 100.0
+                            );
+                        }
                     }
                     Ok(Packet::PeerSaveRestore(saved)) => {
                         last_rx = now;

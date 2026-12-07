@@ -76,12 +76,25 @@ impl Default for VehicleState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WorldState {
     pub hour: u8,
     pub minute: u8,
     pub second: u8,
     pub weather_hash: u32,
+    /// Calendar date (optional tail; year 0 = not sent). Month as the game counts it.
+    pub day: u8,
+    pub month: u8,
+    pub year: u16,
+    /// Season (joaat "winter"/"spring"/"summer"/"autumn") and its sub-variant hash, as the
+    /// game's season getters return them. Optional tail after the date; 0 = not sent.
+    pub season: u32,
+    pub season_sub: u32,
+    /// Weather: `weather_hash` is the host's previous (current) weather type, this is the one
+    /// it is blending into, and `weather_blend` how far (0..=10000 = 0..1). Optional tail after
+    /// the season; next 0 = not sent. Hashes are the game's own weather-table entries.
+    pub weather_next: u32,
+    pub weather_blend: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -94,6 +107,9 @@ pub struct ProfileSync {
     pub weapon_loadout_idx: u8,
     pub storage_items_count: u32,
     pub storage_summary: String,
+    /// Current and full health of the sender's character (0 = unknown). Optional tail.
+    pub health: u16,
+    pub max_health: u16,
 }
 
 /// Live clothing & character appearance sync (GTA VI inventory wardrobe item IDs).
@@ -127,6 +143,8 @@ pub struct PeerSaveRestore {
     pub weapon_hash: u32,
     /// Model of the last vehicle the player was in (0 = none / unknown). Same compatibility.
     pub last_vehicle_key: u64,
+    /// Health when last seen (0 = unknown). Optional tail after last_vehicle_key.
+    pub health: u16,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -300,6 +318,16 @@ impl Packet {
                 buf.push(w.minute);
                 buf.push(w.second);
                 buf.extend_from_slice(&w.weather_hash.to_le_bytes());
+                // Optional tail: the host's calendar date (year 0 = not sent).
+                buf.push(w.day);
+                buf.push(w.month);
+                buf.extend_from_slice(&w.year.to_le_bytes());
+                // Optional tail: the host's season (0 = not sent).
+                buf.extend_from_slice(&w.season.to_le_bytes());
+                buf.extend_from_slice(&w.season_sub.to_le_bytes());
+                // Optional tail: the weather the host is blending into (0 = not sent).
+                buf.extend_from_slice(&w.weather_next.to_le_bytes());
+                buf.extend_from_slice(&w.weather_blend.to_le_bytes());
             }
             Packet::Disconnect { reason } => {
                 buf.push(8);
@@ -315,6 +343,9 @@ impl Packet {
                 buf.push(p.weapon_loadout_idx);
                 buf.extend_from_slice(&p.storage_items_count.to_le_bytes());
                 write_str(&mut buf, &p.storage_summary);
+                // Optional tail (older mods stop reading before it).
+                buf.extend_from_slice(&p.health.to_le_bytes());
+                buf.extend_from_slice(&p.max_health.to_le_bytes());
             }
             Packet::CashTransfer {
                 transfer_id,
@@ -360,6 +391,7 @@ impl Packet {
                 // Optional tail (added later): older decoders stop reading before it.
                 buf.extend_from_slice(&r.weapon_hash.to_le_bytes());
                 buf.extend_from_slice(&r.last_vehicle_key.to_le_bytes());
+                buf.extend_from_slice(&r.health.to_le_bytes());
             }
             Packet::NameUpdate { player_name } => {
                 buf.push(14);
@@ -472,25 +504,51 @@ impl Packet {
                 seat_index: r.read_u8()? as i8,
                 occupied: r.read_u8()? != 0,
             })),
-            7 => Ok(Packet::WorldState(WorldState {
-                hour: r.read_u8()?,
-                minute: r.read_u8()?,
-                second: r.read_u8()?,
-                weather_hash: r.read_u32()?,
-            })),
+            7 => {
+                let mut w = WorldState {
+                    hour: r.read_u8()?,
+                    minute: r.read_u8()?,
+                    second: r.read_u8()?,
+                    weather_hash: r.read_u32()?,
+                    ..WorldState::default()
+                };
+                if r.remaining() >= 4 {
+                    w.day = r.read_u8()?;
+                    w.month = r.read_u8()?;
+                    w.year = r.read_u16()?;
+                }
+                if r.remaining() >= 8 {
+                    w.season = r.read_u32()?;
+                    w.season_sub = r.read_u32()?;
+                }
+                if r.remaining() >= 6 {
+                    w.weather_next = r.read_u32()?;
+                    w.weather_blend = r.read_u16()?;
+                }
+                Ok(Packet::WorldState(w))
+            }
             8 => Ok(Packet::Disconnect {
                 reason: r.read_str()?,
             }),
-            9 => Ok(Packet::ProfileSync(ProfileSync {
-                wallet_cash: r.read_i64()?,
-                bank_cash: r.read_i64()?,
-                stash_cash: r.read_i64()?,
-                personal_vehicle_key: r.read_u64()?,
-                personal_vehicle_name: r.read_str()?,
-                weapon_loadout_idx: r.read_u8()?,
-                storage_items_count: r.read_u32()?,
-                storage_summary: r.read_str()?,
-            })),
+            9 => {
+                let mut p = ProfileSync {
+                    wallet_cash: r.read_i64()?,
+                    bank_cash: r.read_i64()?,
+                    stash_cash: r.read_i64()?,
+                    personal_vehicle_key: r.read_u64()?,
+                    personal_vehicle_name: r.read_str()?,
+                    weapon_loadout_idx: r.read_u8()?,
+                    storage_items_count: r.read_u32()?,
+                    storage_summary: r.read_str()?,
+                    ..ProfileSync::default()
+                };
+                // Optional tail: missing from older mods.
+                if r.remaining() >= 4 {
+                    p.health = r.read_u16()?;
+                    p.max_health = r.read_u16()?;
+                }
+                Ok(Packet::ProfileSync(p))
+            }
             10 => Ok(Packet::CashTransfer {
                 transfer_id: r.read_u32()?,
                 amount: r.read_i64()?,
@@ -524,11 +582,15 @@ impl Packet {
                     last_heading: r.read_f32()?,
                     weapon_hash: 0,
                     last_vehicle_key: 0,
+                    health: 0,
                 };
                 // Optional tail: missing when the host runs an older mod.
                 if r.remaining() >= 12 {
                     restore.weapon_hash = r.read_u32()?;
                     restore.last_vehicle_key = r.read_u64()?;
+                    if r.remaining() >= 2 {
+                        restore.health = r.read_u16()?;
+                    }
                 }
                 Ok(Packet::PeerSaveRestore(restore))
             }
@@ -704,6 +766,7 @@ mod tests {
                 last_heading: 1.25,
                 weapon_hash: 0x1B06_D571,
                 last_vehicle_key: model_key("comet7"),
+                health: 150,
             }),
             Packet::NameUpdate {
                 player_name: "ViceBoss".to_string(),
@@ -754,12 +817,14 @@ mod tests {
             last_pos: [1.0, 2.0, 3.0],
             weapon_hash: 0xAABB_CCDD,
             last_vehicle_key: 0x1122_3344_5566_7788,
+            health: 140,
             ..Default::default()
         };
         let bytes = Packet::PeerSaveRestore(full.clone()).encode();
 
-        // An older host sends the packet without the 12-byte tail: still decodes, tail = 0.
-        let old = &bytes[..bytes.len() - 12];
+        // An older host sends the packet without the 12-byte tail (and without the 2-byte
+        // health after it): still decodes, tail = 0.
+        let old = &bytes[..bytes.len() - 14];
         match Packet::decode(old).expect("old-format restore must decode") {
             Packet::PeerSaveRestore(r) => {
                 assert_eq!(r.weapon_hash, 0);
@@ -770,9 +835,65 @@ mod tests {
             other => panic!("wrong packet {:?}", other),
         }
 
+        // A host from the previous version: weapon/vehicle tail but no health.
+        match Packet::decode(&bytes[..bytes.len() - 2]).expect("v4.1 restore must decode") {
+            Packet::PeerSaveRestore(r) => {
+                assert_eq!(r.weapon_hash, 0xAABB_CCDD);
+                assert_eq!(r.health, 0);
+            }
+            other => panic!("wrong packet {:?}", other),
+        }
+
         // The new format round-trips, and the original fields sit at the same offsets,
         // so an older decoder reading only those gets the same values.
         assert_eq!(Packet::decode(&bytes).unwrap(), Packet::PeerSaveRestore(full));
+    }
+
+    #[test]
+    fn world_state_and_profile_tails_are_optional() {
+        let w = WorldState {
+            hour: 21, minute: 5, second: 9, weather_hash: 0, day: 15, month: 5, year: 2026,
+            season: 0x3EAC282A, season_sub: 0xD74C17E3,
+            weather_next: 0x065B91AE, weather_blend: 5000,
+        };
+        let bytes = Packet::WorldState(w.clone()).encode();
+        assert_eq!(Packet::decode(&bytes).unwrap(), Packet::WorldState(w));
+        // A host from before the weather tail: season decodes, weather_next 0 = "not sent".
+        match Packet::decode(&bytes[..bytes.len() - 6]).unwrap() {
+            Packet::WorldState(o) => {
+                assert_eq!(o.season, 0x3EAC282A);
+                assert_eq!((o.weather_next, o.weather_blend), (0, 0));
+            }
+            other => panic!("wrong packet {:?}", other),
+        }
+        let bytes = &bytes[..bytes.len() - 6];
+        // A host from before the season tail: date decodes, season 0 = "not sent".
+        match Packet::decode(&bytes[..bytes.len() - 8]).unwrap() {
+            Packet::WorldState(o) => {
+                assert_eq!((o.day, o.month, o.year), (15, 5, 2026));
+                assert_eq!((o.season, o.season_sub), (0, 0));
+            }
+            other => panic!("wrong packet {:?}", other),
+        }
+        // An older host: no date. Clock still decodes, year 0 = "no date sent".
+        match Packet::decode(&bytes[..bytes.len() - 12]).unwrap() {
+            Packet::WorldState(o) => {
+                assert_eq!((o.hour, o.minute, o.second), (21, 5, 9));
+                assert_eq!(o.year, 0);
+            }
+            other => panic!("wrong packet {:?}", other),
+        }
+
+        let p = ProfileSync { wallet_cash: 5, storage_summary: "x".into(), health: 120, max_health: 170, ..Default::default() };
+        let bytes = Packet::ProfileSync(p.clone()).encode();
+        assert_eq!(Packet::decode(&bytes).unwrap(), Packet::ProfileSync(p));
+        match Packet::decode(&bytes[..bytes.len() - 4]).unwrap() {
+            Packet::ProfileSync(o) => {
+                assert_eq!(o.wallet_cash, 5);
+                assert_eq!((o.health, o.max_health), (0, 0));
+            }
+            other => panic!("wrong packet {:?}", other),
+        }
     }
 
     #[test]

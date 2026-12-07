@@ -1,0 +1,9 @@
+[package]
+name = "native-research"
+version = "0.1.0"
+edition = "2021"
+description = "Offline scanner: lists every RAGE 9 native handler in the GTA VI image (id, RVA, size, references)"
+
+[workspace]
+
+[dependencies]

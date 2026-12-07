@@ -246,6 +246,9 @@ impl LocalCoopProfile {
             weapon_loadout_idx: self.weapon_loadout_idx,
             storage_items_count: self.storage_items.len() as u32,
             storage_summary: self.storage_items.join(", "),
+            // Filled in by the engine from the live character.
+            health: 0,
+            max_health: 0,
         }
     }
 
@@ -386,6 +389,11 @@ impl HostPeerStore {
                         r.weapon_hash = n as u32;
                     }
                 }
+                "health" => {
+                    if let Ok(n) = val.parse::<u16>() {
+                        r.health = n;
+                    }
+                }
                 "last_vehicle_key" => {
                     if let Some(n) = parse_u64_hex_or_dec(val) {
                         r.last_vehicle_key = n;
@@ -432,6 +440,7 @@ impl HostPeerStore {
              storage_summary = {}\r\n\
              weapon_hash = 0x{:08X}\r\n\
              last_vehicle_key = 0x{:016X}\r\n\
+             health = {}\r\n\
              {}",
             peer_name,
             data.wallet_cash,
@@ -447,6 +456,7 @@ impl HostPeerStore {
             data.storage_summary,
             data.weapon_hash,
             data.last_vehicle_key,
+            data.health,
             pos_line
         );
         fs::write(&path, body)
@@ -504,6 +514,7 @@ mod tests {
             last_heading: 1.25,
             weapon_hash: 0x1B06_D571,
             last_vehicle_key: 0x5555_6666_7777_8888,
+            health: 140,
         };
         store.save("Show id!", &data).expect("save");
         let back = store.load("Show id!").expect("load");

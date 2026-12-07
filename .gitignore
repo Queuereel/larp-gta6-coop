@@ -13,3 +13,4 @@ options.ini
 *.dll
 *.zip
 *.log
+tools/native-research/target/

@@ -149,3 +149,91 @@ New shared rules live in `coop-proto/src/sync.rs` (unit-tested): story-char conf
 - Get both players' `logs\coop-mod.log` from the first session with this build; check: "Game scripts started", "Clothes sync check",
   "Rebuilding Player 2", "World clock set", "switching you to", and the STATUS lines (`rebuilds=`, `save_applied=`).
 - Then in-game research for weather / health / armour / population natives (Step C.12, Step D).
+
+---
+
+## 7. Progress, night of 2026-12-07 (tested on ONE PC with a stand-in player; NOT in a real two-PC session)
+
+Friend package: `Downloads\GTA6-Coop-Update-2026-12-07-night.zip` (not installed into `Downloads\Yes`).
+Still protocol v3: every packet change is an optional tail (older mods ignore extra bytes; newer mods
+read a tail only if it is there). 38 tests pass (1 ignored).
+
+### Step C — now done: clock, date, season, weather
+- **Date**: `GET_CLOCK_DAY_OF_MONTH/MONTH/YEAR`, `SET_CLOCK_DATE(day, month, year)` (verified by read-back).
+  WorldState tail `day, month, year`. Joiner sets it when different, not 23:55–00:05, at most every ~10 s.
+  This story save's own date is 4/0/1970; that is what a host sends, and the joiner copies it.
+- **Season**: game has 4 seasons (joaat `winter/spring/summer/autumn`), each with sub-variants.
+  `GET_SEASON` 0xA8DEA12430B4DBDA, `GET_SEASON_SUB` 0x3F3ACBCC0677FAF4, `SET_SEASON(season, sub)`
+  0xA1AFF1EBFAAD1345. Verified: getters = the pair the game's own script passed to the setter; set summer → read
+  back summer, held 42 s; set winter back. WorldState tail `season, season_sub`.
+- **Weather**: type table of 168 entries (pointer img+0xAB45EB8, 0x38 bytes each, hash first; entry 8 = joaat
+  `rain`), alias table of 15 (`rain` → variant 0x2F55E2BE ...). Base names: HIGHPRESSURE SUNNY MISTY FOG CLOUDS
+  OVERCAST OVERCASTDARK DRIZZLE RAIN THUNDER THUNDERSTORM HURRICANE SHOWER HAIL SANDSTORM (+ alias CLEAR).
+  `GET_PREV_WEATHER_TYPE` 0x4358CD16B414BD51, `GET_NEXT_WEATHER_TYPE` 0x09D5557CAEFDE2C9,
+  `GET_WEATHER_TRANSITION(&prev, &next, &blend)` 0xCBD0EB0DF539864D (blend verified),
+  `SET_WEATHER_TRANSITION(prev, next, blend, false)` 0x5E2192A205C1C357 (set 50/52/0.5 → read back exactly).
+  The game keeps cycling its own weather afterwards, so the joiner compares with every WorldState
+  (`weather_looks_same`: same single weather, or same pair < 5% apart) and sets the host's state when not.
+  A pair the game refuses 3 times (a type this build lacks) is skipped until the host's weather changes;
+  unknown hashes are ignored by the game itself (bounds check, seen in-game: no crash).
+  WorldState: `weather_hash` = host prev, tail `weather_next`, `weather_blend` (0..10000).
+- Tests: joiner with `coop-bot --host-sim --season A:B --weather PREV:NEXT --date D/M/Y` → clock, date, season,
+  weather all applied once, then quiet; real game as host → `coop-bot --bot` printed the host's weather/season
+  every 10 s (`[WORLD]` lines).
+- Soak: 20 min joiner vs `--host-sim --weather-cycle` (a new weather pair every 90 s): 12 changes followed, P2 rebuilds=0,
+  no errors. `--weather-step 20`: 19 changes in 7 min; the unknown hail variant 0x796AD3D7 was skipped and sync carried on.
+- Host soak: real game as host 20 min with `coop-bot --bot`: no errors, WorldState every second, clean disconnect.
+
+### Health (new)
+`GET_ENTITY_HEALTH` / `GET_ENTITY_MAX_HEALTH` / `SET_ENTITY_HEALTH(ped, h, 0)` (verified; max 170).
+ProfileSync tail `health, max_health`; host saves `health` in the joiner's save (PeerSaveRestore tail).
+On restore the joiner gets it back (clamped to max/4..max). Tested with `--restore-health 60`: "Restored health:
+60 of 170"; the game itself regenerates to half (85).
+Host side tested too: real game as host + `coop-bot --bot --health 120` → host wrote `health = 120` to
+`data/peers/BotP2.ini` and sent the save back on reconnect.
+
+### Research tools (test install only; off unless `COOP_NATIVE_TRACE=1`)
+`bench\coop-research-run.ps1 -Tag X -Trace -TraceRanges a-b -InputScript bench\input\press-a.txt [-Role join]`.
+Probe verbs appended to `larp-amd\logs\coop-probe.txt`: `call`, `watch`, `scandump <rva> <len>`,
+`scanderef <rva> <len> [off]`, `scanhashes <rva> <count> <stride>`. Offline: the decrypted image
+`larp-amd\cache\images\larp-image-b99f876b74d4a77f.dll` + `tools\native-research\natives-b99f876b.tsv`
+(data/impl refs per native) found the weather natives without guessing.
+
+### Still not synced
+- Traffic / NPCs: needs a way to list nearby cars/peds. A trace of the whole PED range (idx 5400-6100, 8 min of play,
+  `bench/coop-runs/pedtrace1` on the test install) saw no (ped, array) native being called; next try the game's entity pools
+  (offline: find the pool globals the entity natives use) or trace other modules during busier play.
+  Offline: img+0x7BA630 (used by almost every entity native) = 0x4372D0 handle→object (a lock-free table of
+  entities that already have a script handle; ambient traffic usually has none) + a vtable type check
+  (0x291DD2F1). So listing traffic needs the real vehicle/ped pools - not found yet.
+  Each game still has its own cars and people.
+- Armour, ammo.
+  Offline lead (08:10): GET_ENTITY_HEALTH (impl 0x5DAB190) and GET_ENTITY_MAX_HEALTH (impl 0x3C2FDF0) both call
+  0x2BA4E0 (entity, &health, &max) after a type-flag test on [ent+0x30] bit 0x1C. No other native in the table
+  calls 0x2BA4E0, so armour is read some other way: needs a disassembler (llvm-objdump, a download) or in-game
+  probes on the test install.
+  With llvm-objdump (rustup component llvm-tools, installed 2026-12-07 with the user's OK) + scratchpad xref tool:
+  ped health lives in a component (lookup 0x4DB7B80 by [ent+0x9c]) -> [comp+0x20] = obj, [obj+0x68] = D;
+  D+0x40 health, D+0x38 max health, D+0x34 unknown. Native 0xD02624B2F79FC723 (idx 5552) returns int(D+0x34).
+  In-game read (run armour1): health 85, max 170, 0xD026... = 100, 0x17CDB10CB8FF5BE9 = 170 (max health again),
+  0x49EC11AA34BD501D = 40.8 (another component, +0x38). 0x9B2B5774602469A3 (ped, 0..5) = -1 for all six
+  (per-ped "slots" set by 0xD4074D363491668F - not armour as far as can be told). D+0x34 = 100 might be armour
+  or max armour; no setter found, and nothing in the game changed it, so it is NOT verified. Armour still not synced.
+  Traffic lead (09:00): entity -> script handle is 0x2A6520(entity, &handle, 2) (PLAYER_PED_ID impl 0x5172940).
+  91 natives call it; none of them fills an array of handles (all single-entity getters; 0x101C480 is a hash-map
+  lookup of named entities, not a list). Listing nearby cars/peds needs the ECS tables directly (entity ids:
+  type in bits 17-21, index in the low 17 bits; per-type tables at img+0xABBEEC8..EE8, see 0x50DBE50/0x4DA6540).
+
+### Traffic / NPC workaround (2026-12-07 morning, research only - nothing in the mod yet)
+- 0x58807E9B3CC54789 (idx 5465) = closest ped to a point. Args: vec packed in 2 cells (x|y, z), radius f32,
+  bool, bool, Ped* out (16-byte handle), bool x4; returns bool. Queries the ped grid (img+0xAB72E08).
+  VERIFIED in-game (run traffic1): (vec, f:100, 1, 1, out, 0,0,0,0) returned a real ambient ped 22 m away
+  (coords + model read back). With (0,0) as the two bools: nothing. A 3x3 grid of queries (300 m apart, r=300)
+  found 3 different peds, incl. our own Player 2 puppet (filter by model / handle).
+- 0x0655B748BDA840CC (idx 4568) = random vehicle in an area: args x, y, z, radius (separate f32 cells),
+  model key (0 = any); returns a vehicle handle. Queries the vehicle grid (img+0xA9EC940), picks a random hit,
+  filter flags 0x104 (probably skips mission/script cars). NOT verified: returned 0 every time at the test spot
+  (a porch by the sea, no traffic; the Player 2 car nearby is a script car).
+- Plan ("host bubble"): host samples peds/cars within ~80 m (grid of closest-ped queries + repeated random-vehicle
+  queries), sends model/pos/heading/vel of up to ~16 each; joiner spawns copies with VI_CREATE_*_ASYNC and moves
+  them like the P2 puppet, and deletes its own ambient ones found by the same queries. Next: verify 4568 at a road.

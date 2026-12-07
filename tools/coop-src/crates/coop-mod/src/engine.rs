@@ -91,6 +91,14 @@ pub struct SharedBridge {
     pub host_clock: Option<(u8, u8, u8)>,
     /// Bumped on every WorldState from the host, so each one is applied exactly once.
     pub host_clock_seq: u32,
+    /// Our game's calendar date (day, month, year), read every few seconds.
+    pub local_date: Option<(u8, u8, u16)>,
+    pub local_season: Option<(u32, u32)>,
+    pub local_weather: Option<(u32, u32, f32)>,
+    pub host_weather: Option<(u32, u32, f32)>,
+    pub host_season: Option<(u32, u32)>,
+    /// The host's date from its last WorldState (None: an older host that sends none).
+    pub host_date: Option<(u8, u8, u16)>,
     pub inbound_transfers: Vec<(u32, i64, String)>,
     pub engine_cmds: Vec<MenuCommand>,
 }
@@ -122,6 +130,8 @@ impl SharedBridge {
                 weapon_loadout_idx: 0,
                 storage_items_count: 0,
                 storage_summary: String::new(),
+                health: 0,
+                max_health: 0,
             },
             local_outfit: None,
             local_outfit_dirty: false,
@@ -146,6 +156,12 @@ impl SharedBridge {
             pending_restore_is_backup: false,
             host_clock: None,
             host_clock_seq: 0,
+            local_date: None,
+            local_season: None,
+            local_weather: None,
+            host_weather: None,
+            host_season: None,
+            host_date: None,
             inbound_transfers: Vec::new(),
             engine_cmds: Vec::new(),
         }
@@ -281,6 +297,21 @@ struct EngineRuntime {
     /// busy lock on one frame can't lose it).
     restore_settled: bool,
     char_lock_last_frame: Option<u64>,
+    /// Restored cash waiting for the restore's character switch: ((wallet, bank, stash),
+    /// character, frame the restore was applied).
+    pending_balances: Option<((i64, i64, i64), u32, u64)>,
+    /// Restored health waiting the same way: (health, character, frame).
+    pending_health: Option<(u16, u32, u64)>,
+    /// Our character's (health, max health), read every 30 frames (0 = unknown).
+    local_health: (u16, u16),
+    local_date: Option<(u8, u8, u16)>,
+    local_season: Option<(u32, u32)>,
+    last_season_set_frame: u64,
+    local_weather: Option<(u32, u32, f32)>,
+    last_weather_set_frame: u64,
+    weather_miss: ((u32, u32), u8),
+    weather_logged: (u32, u32),
+    last_date_set_frame: u64,
 
     // Ids for our own vehicles, so the other player can say "I'm in YOUR car".
     my_veh_ids: Vec<(Entity, u32)>,
@@ -324,6 +355,9 @@ struct EngineRuntime {
     p2_veh_blip: i32,
     p2_veh_spawner: AsyncSpawnJob,
     p2_veh_spawn_cooldown: u32,
+
+    /// Research mode only: natives called from `logs\coop-probe.txt`.
+    probes: Option<crate::trace::Probes>,
 }
 
 pub fn install_engine_hook(
@@ -372,6 +406,31 @@ pub fn install_engine_hook(
         ORIG_PLAYER_PED_ID.store(orig as usize, Ordering::Release);
         natives.override_handler(id::PLAYER_PED_ID, orig as usize);
 
+        // Research mode only (COOP_NATIVE_TRACE=1): count and sample every native the game calls.
+        let mut trace_note: Option<String> = None;
+        let mut probes: Option<crate::trace::Probes> = None;
+        if crate::trace::requested() {
+            let logs = data_dir
+                .parent()
+                .map(|p| p.join("logs"))
+                .unwrap_or_else(|| PathBuf::from("logs"));
+            trace_note = Some(
+                match crate::trace::install(
+                    &mut natives,
+                    base,
+                    &[id::PLAYER_PED_ID],
+                    logs.join("native-trace.tsv"),
+                ) {
+                    Ok(n) => format!(
+                        "NATIVE TRACE ON: {} natives hooked -> logs\\native-trace.tsv; probes from logs\\coop-probe.txt",
+                        n
+                    ),
+                    Err(e) => format!("NATIVE TRACE failed: {}", e),
+                },
+            );
+            probes = Some(crate::trace::Probes::new(logs.join("coop-probe.txt")));
+        }
+
         let local_profile = LocalCoopProfile::load_or_create(&data_dir, &player_name);
         let init_profile_sync = local_profile.to_sync();
         let init_player_name = player_name.clone();
@@ -415,6 +474,17 @@ pub fn install_engine_hook(
             restore_applied_for: None,
             restore_settled: false,
             char_lock_last_frame: None,
+            pending_balances: None,
+            pending_health: None,
+            local_health: (0, 0),
+            local_date: None,
+            local_season: None,
+            local_weather: None,
+            last_date_set_frame: 0,
+            last_season_set_frame: 0,
+            weather_miss: ((0, 0), 0),
+            weather_logged: (0, 0),
+            last_weather_set_frame: 0,
             my_veh_ids: Vec::new(),
             next_my_veh_id: VEH_ID_FIRST,
             p2_ped: Entity::NONE,
@@ -445,6 +515,7 @@ pub fn install_engine_hook(
             p2_veh_blip: 0,
             p2_veh_spawner: AsyncSpawnJob::new(),
             p2_veh_spawn_cooldown: 0,
+            probes,
         };
 
         if let Ok(mut guard) = ENGINE.lock() {
@@ -456,6 +527,9 @@ pub fn install_engine_hook(
             sh.role = role;
             sh.local_player_name = init_player_name;
             sh.local_profile = init_profile_sync;
+            if let Some(note) = trace_note {
+                sh.push_event(note);
+            }
         }
 
         let st_en = minhook_sys::MH_EnableHook(ped_addr as *mut c_void as _);
@@ -771,8 +845,32 @@ impl EngineRuntime {
             }
         }
 
+        // 1b. Research mode: run probe lines from logs\coop-probe.txt.
+        if let Some(mut probes) = self.probes.take() {
+            let veh = if local_in_veh {
+                self.natives.get_vehicle_ped_is_using(me)
+            } else {
+                Entity::NONE
+            };
+            probes.tick(&self.natives, me, veh, &mut events);
+            self.probes = Some(probes);
+        }
+
         // 2. Refresh live wallet balances & detect live clothing changes periodically
         let local_clock = self.natives.get_clock_hms();
+        if self.frames_run % 150 == 3 {
+            self.local_date = self.natives.get_clock_date();
+            self.local_season = self.natives.get_season();
+        }
+        if self.frames_run % 30 == 11 {
+            self.local_weather = self.natives.get_weather();
+        }
+        if self.frames_run % 30 == 7 {
+            self.local_health = match self.natives.get_entity_health(me) {
+                Some((h, m)) if h >= 0 && m > 0 => (h.min(u16::MAX as i32) as u16, m.min(u16::MAX as i32) as u16),
+                _ => (0, 0),
+            };
+        }
         if self.frames_run % 60 == 1 {
             if let Some(bal) = profile::read_live_wallet(self.base) {
                 self.profile.update_balances(&bal);
@@ -910,6 +1008,33 @@ impl EngineRuntime {
         if self.tick_local_char_job(me, local_pos, local_heading, &mut events) {
             outfit_dirty = true;
         }
+        // Restored health likewise goes on the character the restore switched us to.
+        if let Some((health, char_hash, at)) = self.pending_health {
+            let switched = self.local_char_job.is_none() && self.local_char_hash == char_hash;
+            let gave_up = self.local_char_job.is_none() && self.frames_run.saturating_sub(at) > 400;
+            if switched || gave_up {
+                self.pending_health = None;
+                let ped = self.natives.player_ped_id();
+                self.apply_saved_health(ped, health, &mut events);
+            }
+        }
+        // Restored cash goes on once the restore's character switch is done (or gave up).
+        if let Some(((w, b, s), char_hash, at)) = self.pending_balances {
+            let switched = self.local_char_job.is_none() && self.local_char_hash == char_hash;
+            let gave_up = self.local_char_job.is_none() && self.frames_run.saturating_sub(at) > 400;
+            if switched || gave_up {
+                self.pending_balances = None;
+                if let Some(bal) = profile::set_exact_live_balances(self.base, w, b, s) {
+                    self.profile.update_balances(&bal);
+                    events.push(format!(
+                        "Restored cash applied to {}: Wallet=${} Bank=${}",
+                        char_display_name(self.local_char_hash),
+                        bal.wallet_cash,
+                        bal.bank_cash
+                    ));
+                }
+            }
+        }
         match self.my_veh_spawner.tick(&mut self.spawn_ctx, &self.natives) {
             SpawnOutcome::Pending => {}
             SpawnOutcome::Ready(veh, key) => {
@@ -960,6 +1085,90 @@ impl EngineRuntime {
                             ));
                         }
                         self.clock_synced_once = true;
+                    }
+                    // The host's calendar date too (newer hosts only; checked with each
+                    // WorldState, set only when it differs).
+                    let host_date = SHARED.try_lock().ok().and_then(|s| s.host_date);
+                    if let (Some(hd), Some(ld)) = (host_date, self.local_date) {
+                        let valid = (1..=31).contains(&hd.0) && hd.1 <= 12 && hd.2 > 0;
+                        // Around midnight the two games turn the day at slightly different
+                        // moments: leave the date alone from 23:55 to 00:05.
+                        let near_midnight = (hc.0 == 23 && hc.1 >= 55) || (hc.0 == 0 && hc.1 < 5);
+                        // At most once per ~10 s, so a game that keeps its own date can't
+                        // make us set it (and log it) every second.
+                        if valid && !near_midnight && hd != ld && self.frames_run.saturating_sub(self.last_date_set_frame) > 300 {
+                            self.last_date_set_frame = self.frames_run;
+                            self.natives.set_clock_date(hd.0, hd.1, hd.2);
+                            self.local_date = self.natives.get_clock_date();
+                            events.push(format!(
+                                "World date set to the host's {}/{}/{} (was {}/{}/{})",
+                                hd.0, hd.1, hd.2, ld.0, ld.1, ld.2
+                            ));
+                        }
+                    }
+                    // The host's season (newer hosts only). Only the four seasons the game
+                    // has are passed on, and at most once per ~10 s.
+                    let host_season = SHARED.try_lock().ok().and_then(|s| s.host_season);
+                    if let (Some(hs), Some(ls)) = (host_season, self.local_season) {
+                        if season_name(hs.0).is_some()
+                            && hs.1 != 0
+                            && hs != ls
+                            && self.frames_run.saturating_sub(self.last_season_set_frame) > 300
+                        {
+                            self.last_season_set_frame = self.frames_run;
+                            self.natives.set_season(hs.0, hs.1);
+                            self.local_season = self.natives.get_season();
+                            events.push(format!(
+                                "Season set to the host's {} (was {}){}",
+                                season_name(hs.0).unwrap_or("?"),
+                                season_name(ls.0).unwrap_or("?"),
+                                if self.local_season == Some(hs) { "" } else { " - the game did not take it" }
+                            ));
+                        }
+                    }
+                    // The host's weather (newer hosts only). The game keeps cycling its own
+                    // weather, so this is checked with every WorldState: set whenever we are on
+                    // other weather types or more than 5% apart in the blend between them.
+                    // If the game doesn't take a pair 3 times running (a type this game build
+                    // doesn't have), that pair is skipped until the host's weather changes.
+                    let host_weather = SHARED.try_lock().ok().and_then(|s| s.host_weather);
+                    if let (Some(hw), Some(lw)) = (host_weather, self.local_weather) {
+                        if self.weather_miss.0 != (hw.0, hw.1) {
+                            self.weather_miss = ((hw.0, hw.1), 0);
+                        }
+                        if !weather_looks_same(hw, lw)
+                            && self.weather_miss.1 < 3
+                            && self.frames_run.saturating_sub(self.last_weather_set_frame) > 20
+                        {
+                            self.last_weather_set_frame = self.frames_run;
+                            self.natives.set_weather_transition(hw.0, hw.1, hw.2);
+                            self.local_weather = self.natives.get_weather();
+                            let took = matches!(self.local_weather, Some(n) if n.0 == hw.0 && n.1 == hw.1);
+                            if took {
+                                self.weather_miss.1 = 0;
+                                // One line per weather change of the host, not per correction.
+                                if self.weather_logged != (hw.0, hw.1) {
+                                    self.weather_logged = (hw.0, hw.1);
+                                    events.push(format!(
+                                        "Weather set to the host's {} -> {} ({:.0}%) (was {} -> {})",
+                                        weather_name(hw.0),
+                                        weather_name(hw.1),
+                                        hw.2 * 100.0,
+                                        weather_name(lw.0),
+                                        weather_name(lw.1)
+                                    ));
+                                }
+                            } else {
+                                self.weather_miss.1 += 1;
+                                if self.weather_miss.1 == 3 {
+                                    events.push(format!(
+                                        "The game did not take the host's weather {} -> {} - skipped until the host's weather changes",
+                                        weather_name(hw.0),
+                                        weather_name(hw.1)
+                                    ));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1031,7 +1240,9 @@ impl EngineRuntime {
         // 9. Push updated state back to SharedBridge
         let p2_ped_alive = self.p2_ped.is_valid() && self.natives.does_entity_exist(self.p2_ped);
         let p2_veh_alive = self.p2_veh.is_valid() && self.natives.does_entity_exist(self.p2_veh);
-        let prof_sync = self.profile.to_sync();
+        let mut prof_sync = self.profile.to_sync();
+        prof_sync.health = self.local_health.0;
+        prof_sync.max_health = self.local_health.1;
 
         if let Ok(mut sh) = SHARED.try_lock() {
             sh.frames_run = self.frames_run;
@@ -1046,6 +1257,9 @@ impl EngineRuntime {
             sh.local_in_vehicle = local_in_veh;
             sh.local_vehicle = local_veh_state;
             sh.local_clock = local_clock;
+            sh.local_date = self.local_date;
+            sh.local_season = self.local_season;
+            sh.local_weather = self.local_weather;
             sh.local_profile = prof_sync;
             // Queue this frame so the network thread sends every fresh capture exactly once,
             // stamped with the time the game actually read it (not when it was sent).
@@ -1072,7 +1286,9 @@ impl EngineRuntime {
             sh.p2_veh_spawned = p2_veh_alive;
             sh.p2_rebuilds = self.p2_rebuilds;
             sh.p2_moves = self.p2_moves;
-            if self.restore_settled {
+            // Not while restored cash still waits for a character switch: until then our
+            // live wallet is the wrong character's and must not be saved as ours.
+            if self.restore_settled && self.pending_balances.is_none() {
                 sh.restore_settled = true;
             }
             for ev in events {
@@ -1413,6 +1629,20 @@ impl EngineRuntime {
             && remote_player.map_or(false, |rp| rules::joiner_conflicts_with_host(rp.char_hash, char_hash))
     }
 
+    /// Puts the health the host saved for us back on `ped`. Never below a quarter of full
+    /// health, so a save taken mid-fight can't drop us into the world nearly dead.
+    fn apply_saved_health(&self, ped: Entity, saved: u16, events: &mut Vec<String>) {
+        let Some((now, max)) = self.natives.get_entity_health(ped) else { return };
+        if max <= 0 || now <= 0 {
+            return;
+        }
+        let want = (saved as i32).clamp(max / 4, max);
+        if want != now {
+            self.natives.set_entity_health(ped, want);
+            events.push(format!("Restored health: {} of {} (was {})", want, max, now));
+        }
+    }
+
     /// Applies what the host saved for us (cash, car, weapons, character, clothes). Position is
     /// saved by the host but not restored automatically: in co-op you usually want to be near
     /// the host, and jumping to an old spot can drop you somewhere the map isn't loaded yet.
@@ -1428,12 +1658,25 @@ impl EngineRuntime {
         host_name: &str,
         events: &mut Vec<String>,
     ) {
-        if let Some(bal) = profile::set_exact_live_balances(
-            self.base,
-            restore.wallet_cash,
-            restore.bank_cash,
-            restore.stash_cash,
-        ) {
+        // The game keeps a wallet per protagonist. If this restore switches us to another
+        // one, the cash must go on that character's wallet, so it waits for the switch
+        // (setting it first put the host's saved $1099 on Lucia, then Jason showed his own $99).
+        let switching = rules::is_story_char(restore.char_hash)
+            && restore.char_hash != self.local_char_hash
+            && !rules::joiner_conflicts_with_host(host_char, restore.char_hash);
+        let balances = (restore.wallet_cash, restore.bank_cash, restore.stash_cash);
+        if restore.health > 0 {
+            if switching {
+                self.pending_health = Some((restore.health, restore.char_hash, self.frames_run));
+            } else {
+                self.apply_saved_health(me, restore.health, events);
+            }
+        }
+        if switching {
+            self.pending_balances = Some((balances, restore.char_hash, self.frames_run));
+        } else if let Some(bal) =
+            profile::set_exact_live_balances(self.base, balances.0, balances.1, balances.2)
+        {
             self.profile.update_balances(&bal);
         }
         if restore.personal_vehicle_key != 0 {
@@ -2692,4 +2935,64 @@ fn dist3(a: [f32; 3], b: [f32; 3]) -> f32 {
     let dy = a[1] - b[1];
     let dz = a[2] - b[2];
     (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+/// Name of one of the game's four seasons (joaat of the lowercase name), None for anything else.
+fn season_name(hash: u32) -> Option<&'static str> {
+    ["winter", "spring", "summer", "autumn"]
+        .into_iter()
+        .find(|n| joaat(n) == hash)
+}
+
+/// Readable name for a weather hash: one of the game's base weather names (joaat), else the
+/// hash (the game also has many named variants we don't know the names of).
+fn weather_name(hash: u32) -> String {
+    [
+        "highpressure", "sunny", "clear", "misty", "fog", "clouds", "overcast", "overcastdark",
+        "drizzle", "rain", "thunder", "thunderstorm", "hurricane", "shower", "hail", "sandstorm",
+    ]
+    .into_iter()
+    .find(|n| joaat(n) == hash)
+    .map(|n| n.to_uppercase())
+    .unwrap_or_else(|| format!("0x{:08X}", hash))
+}
+
+/// What a (previous, next, blend) weather state looks like: one weather type when the blend
+/// is (nearly) at either end, else the pair. Two states look the same when they show the same
+/// single weather, or the same pair less than 5% apart. After a blend reaches 100% the game
+/// moves on by itself (next becomes previous and it picks a new next at 0%), which looks the
+/// same and must not count as a difference.
+fn weather_looks_same(a: (u32, u32, f32), b: (u32, u32, f32)) -> bool {
+    const NEAR: f32 = 0.05;
+    let single = |w: (u32, u32, f32)| {
+        if w.0 == w.1 || w.2 <= NEAR {
+            Some(w.0)
+        } else if w.2 >= 1.0 - NEAR {
+            Some(w.1)
+        } else {
+            None
+        }
+    };
+    match (single(a), single(b)) {
+        (Some(x), Some(y)) => x == y,
+        (None, None) => a.0 == b.0 && a.1 == b.1 && (a.2 - b.2).abs() <= NEAR,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod weather_tests {
+    use super::weather_looks_same;
+
+    #[test]
+    fn finished_blend_matches_the_next_transition() {
+        // Host held at storm -> rain 100%; our game moved on to rain -> X at 2%.
+        assert!(weather_looks_same((1, 2, 1.0), (2, 9, 0.02)));
+        assert!(!weather_looks_same((1, 2, 1.0), (2, 9, 0.30)));
+        assert!(weather_looks_same((1, 2, 0.50), (1, 2, 0.53)));
+        assert!(!weather_looks_same((1, 2, 0.50), (1, 2, 0.60)));
+        assert!(!weather_looks_same((1, 2, 0.50), (1, 3, 0.50)));
+        assert!(weather_looks_same((4, 4, 0.7), (4, 8, 0.0)));
+        assert!(!weather_looks_same((4, 4, 0.0), (5, 5, 0.0)));
+    }
 }

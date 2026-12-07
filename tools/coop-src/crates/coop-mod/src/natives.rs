@@ -167,6 +167,35 @@ pub mod id {
     pub const GET_CLOCK_MINUTES: u64 = 0x47DC_2440_B1E9_DDCE;
     pub const GET_CLOCK_SECONDS: u64 = 0x9D4A_0F7F_49EF_E541;
     pub const SET_CLOCK_TIME: u64 = 0x04D2_1127_C5AD_3A60;
+
+    // Verified in-game 2026-12-07 (test install, probes with read-back):
+    // date getters agree with SET_CLOCK_DATE(15, 5, 2026) read back as 15/5/2026;
+    // GET_ENTITY_HEALTH / MAX_HEALTH gave 85/170, matching the game's own crash report
+    // ("Player Health: 85.00/170.00"); SET_ENTITY_HEALTH(me, 120, 0) read back as 120.
+    pub const GET_CLOCK_DAY_OF_MONTH: u64 = 0x3ABB_7F5A_20D0_2869;
+    pub const GET_CLOCK_MONTH: u64 = 0x8615_4E53_D2BB_1703;
+    pub const GET_CLOCK_YEAR: u64 = 0x73B5_B745_1EC9_235D;
+    pub const SET_CLOCK_DATE: u64 = 0xA9D6_BE1D_FD52_CF6D;
+    pub const GET_ENTITY_HEALTH: u64 = 0x158C_3F08_7DC9_7878;
+    pub const GET_ENTITY_MAX_HEALTH: u64 = 0x92E8_F3C3_EA28_A89F;
+    pub const SET_ENTITY_HEALTH: u64 = 0x7420_54EA_53D8_9812;
+    // Season (verified 2026-12-07 on the test install): the two getters read the game's
+    // season table (4 entries: joaat winter/spring/summer/autumn, each with sub-variants)
+    // and returned 0x3EAC282A ("winter") / 0xD74C17E3 - the exact pair the game's own script
+    // passed to SET_SEASON at startup (seen in a native trace).
+    pub const GET_SEASON: u64 = 0xA8DE_A124_30B4_DBDA;
+    pub const GET_SEASON_SUB: u64 = 0x3F3A_CBCC_0677_FAF4;
+    pub const SET_SEASON: u64 = 0xA1AF_F1EB_FAAD_1345;
+    // Weather (verified 2026-12-07 on the test install). The game's weather-type table
+    // (168 entries; entry 8 = joaat "rain") is indexed by the "previous" and "next" weather;
+    // the getters returned table[prev] / table[next] exactly as read from memory. SET_WEATHER_
+    // TRANSITION(prev, next, blend, false) with the variant hashes the getters return set
+    // prev/next/blend exactly (read back 50/52/0.5); GET_WEATHER_TRANSITION's third pointer
+    // got the blend (0.5). The game keeps cycling its own weather afterwards.
+    pub const GET_PREV_WEATHER_TYPE: u64 = 0x4358_CD16_B414_BD51;
+    pub const GET_NEXT_WEATHER_TYPE: u64 = 0x09D5_557C_AEFD_E2C9;
+    pub const GET_WEATHER_TRANSITION: u64 = 0xCBD0_EB0D_F539_864D;
+    pub const SET_WEATHER_TRANSITION: u64 = 0x5E21_92A2_05C1_C357;
 }
 
 pub struct NativeTable {
@@ -307,6 +336,11 @@ impl NativeTable {
 
     pub fn get(&self, native_id: u64) -> Option<usize> {
         self.map.get(&native_id).copied()
+    }
+
+    /// Every (native id, handler address) pair (research mode).
+    pub fn entries(&self) -> Vec<(u64, usize)> {
+        self.map.iter().map(|(k, v)| (*k, *v)).collect()
     }
 
     /// Replaces a handler entry (used to point `PLAYER_PED_ID` to MinHook's trampoline so our own calls skip our detour).
@@ -669,6 +703,68 @@ impl NativeTable {
 
     pub fn set_clock_time(&self, h: u8, m: u8, s: u8) {
         let _ = self.call(id::SET_CLOCK_TIME, &[h as u64, m as u64, s as u64, 0]);
+    }
+
+    /// (day of month, month as the game counts it, year); None if a call failed.
+    pub fn get_clock_date(&self) -> Option<(u8, u8, u16)> {
+        let d = self.call(id::GET_CLOCK_DAY_OF_MONTH, &[])?[0] as u32;
+        let m = self.call(id::GET_CLOCK_MONTH, &[])?[0] as u32;
+        let y = self.call(id::GET_CLOCK_YEAR, &[])?[0] as u32;
+        (d <= 31 && m <= 12 && y <= 9999).then_some((d as u8, m as u8, y as u16))
+    }
+
+    pub fn set_clock_date(&self, day: u8, month: u8, year: u16) {
+        let _ = self.call(id::SET_CLOCK_DATE, &[day as u64, month as u64, year as u64]);
+    }
+
+    /// (season, sub-variant) hashes; None until the game has a season.
+    pub fn get_season(&self) -> Option<(u32, u32)> {
+        let s = self.call(id::GET_SEASON, &[])?[0] as u32;
+        let sub = self.call(id::GET_SEASON_SUB, &[])?[0] as u32;
+        (s != 0).then_some((s, sub))
+    }
+
+    pub fn set_season(&self, season: u32, sub: u32) {
+        let _ = self.call(id::SET_SEASON, &[season as u64, sub as u64]);
+    }
+
+    /// (previous weather, next weather, blend 0..1); None until the game has weather.
+    pub fn get_weather(&self) -> Option<(u32, u32, f32)> {
+        let prev = self.call(id::GET_PREV_WEATHER_TYPE, &[])?[0] as u32;
+        let next = self.call(id::GET_NEXT_WEATHER_TYPE, &[])?[0] as u32;
+        let (mut a, mut b, mut blend): (u64, u64, u64) = (0, 0, 0);
+        let pa = &mut a as *mut u64 as usize as u64;
+        let pb = &mut b as *mut u64 as usize as u64;
+        let pc = &mut blend as *mut u64 as usize as u64;
+        self.call(id::GET_WEATHER_TRANSITION, &[pa, pb, pc])?;
+        let blend = f32::from_bits(blend as u32);
+        (prev != 0 && next != 0 && blend.is_finite())
+            .then_some((prev, next, blend.clamp(0.0, 1.0)))
+    }
+
+    /// Only pass hashes the game's own weather getters returned (the game looks them up
+    /// in its weather-type table).
+    pub fn set_weather_transition(&self, prev: u32, next: u32, blend: f32) {
+        let _ = self.call(
+            id::SET_WEATHER_TRANSITION,
+            &[prev as u64, next as u64, blend.clamp(0.0, 1.0).to_bits() as u64, 0],
+        );
+    }
+
+    /// (health, max health); None if the calls failed or the entity is gone.
+    pub fn get_entity_health(&self, e: Entity) -> Option<(i32, i32)> {
+        if !e.is_valid() {
+            return None;
+        }
+        let h = self.call(id::GET_ENTITY_HEALTH, &[e.a, e.b])?[0] as i32;
+        let m = self.call(id::GET_ENTITY_MAX_HEALTH, &[e.a, e.b])?[0] as i32;
+        Some((h, m))
+    }
+
+    pub fn set_entity_health(&self, e: Entity, health: i32) {
+        if e.is_valid() {
+            let _ = self.call(id::SET_ENTITY_HEALTH, &[e.a, e.b, health.max(0) as u64, 0]);
+        }
     }
 
     pub fn blip_add_for_coords(&self, style: u32, pos: Vec3) -> i32 {

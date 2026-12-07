@@ -6,6 +6,7 @@ mod overlay;
 mod profile;
 mod remote;
 mod spawner;
+mod trace;
 mod wardrobe;
 mod win32;
 
@@ -897,12 +898,29 @@ fn run_worker() {
                     && now.duration_since(last_world_sync) >= Duration::from_secs(1)
                 {
                     last_world_sync = now;
+                    let (date, season, weather) = SHARED
+                        .lock()
+                        .map(|sh| {
+                            (
+                                sh.local_date.unwrap_or((0, 0, 0)),
+                                sh.local_season.unwrap_or((0, 0)),
+                                sh.local_weather.unwrap_or((0, 0, 0.0)),
+                            )
+                        })
+                        .unwrap_or(((0, 0, 0), (0, 0), (0, 0, 0.0)));
                     let ws = WorldState {
                         hour: local_clock.0,
                         minute: local_clock.1,
                         second: local_clock.2,
-                        // No verified weather native for this game build yet (0 = not sent).
-                        weather_hash: 0,
+                        // The weather we are in and the one we are blending into (0 = unknown).
+                        weather_hash: weather.0,
+                        day: date.0,
+                        month: date.1,
+                        year: date.2,
+                        season: season.0,
+                        season_sub: season.1,
+                        weather_next: weather.1,
+                        weather_blend: (weather.2.clamp(0.0, 1.0) * 10000.0).round() as u16,
                     };
                     if tr.sock.send_to(&Packet::WorldState(ws).encode(), p.addr).is_ok() {
                         p.tx_packets += 1;
@@ -1530,6 +1548,13 @@ fn handle_packet(
                     if cfg.role == Role::Join {
                         if let Ok(mut sh) = SHARED.lock() {
                             sh.host_clock = Some((w.hour, w.minute, w.second));
+                            sh.host_date = (w.year != 0).then_some((w.day, w.month, w.year));
+                            sh.host_season = (w.season != 0).then_some((w.season, w.season_sub));
+                            sh.host_weather = (w.weather_hash != 0 && w.weather_next != 0).then_some((
+                                w.weather_hash,
+                                w.weather_next,
+                                w.weather_blend.min(10000) as f32 / 10000.0,
+                            ));
                             sh.host_clock_seq = sh.host_clock_seq.wrapping_add(1);
                         }
                     }
@@ -1554,7 +1579,14 @@ fn handle_packet(
                         p.host_save.personal_vehicle_name = prof.personal_vehicle_name.clone();
                         p.host_save.weapon_loadout_idx = prof.weapon_loadout_idx;
                         p.host_save.storage_summary = prof.storage_summary.clone();
-                        if changed {
+                        // Health (newer joiners only). Saved on bigger changes, so ordinary
+                        // regeneration doesn't rewrite the save file every two seconds.
+                        let health_changed = prof.health > 0
+                            && (prof.health as i32 - p.host_save.health as i32).abs() >= 10;
+                        if health_changed {
+                            p.host_save.health = prof.health;
+                        }
+                        if changed || health_changed {
                             p.host_save_dirty = true;
                         }
                     }
@@ -1723,6 +1755,7 @@ fn own_save_snapshot(sh: &engine::SharedBridge) -> PeerSaveRestore {
             .filter(|v| v.occupied)
             .map(|v| v.model_key)
             .unwrap_or(0),
+        health: sh.local_profile.health,
     }
 }
 
