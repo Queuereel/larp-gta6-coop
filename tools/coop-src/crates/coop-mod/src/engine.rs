@@ -10,8 +10,8 @@ use coop_proto::hash::{
 };
 use coop_proto::jitter::lerp_angle_rad;
 use coop_proto::packet::{
-    OutfitSync, PeerSaveRestore, PlayerState, ProfileSync, VehicleState, FLAG_IN_VEHICLE,
-    FLAG_ON_FOOT, FLAG_SPRINTING,
+    OutfitSync, PeerSaveRestore, PlayerState, ProfileSync, VehicleState, FLAG_DEAD,
+    FLAG_IN_VEHICLE, FLAG_ON_FOOT, FLAG_SPRINTING,
 };
 use coop_proto::sync::{self as rules, Debounce, VEH_ID_FIRST, VEH_ID_RECEIVER_OWNED};
 use std::f32::consts::{PI, TAU};
@@ -75,6 +75,10 @@ pub struct SharedBridge {
     pub restore_settled: bool,
     pub log_events: Vec<String>,
     pub outbound_transfers: Vec<(u32, i64, String)>,
+    /// The local player is dead (sent as FLAG_DEAD).
+    pub local_dead: bool,
+    /// PvP hits we landed on Player 2's puppet: (hit id, share of max health, fatal).
+    pub outbound_hits: Vec<(u32, f32, bool)>,
 
     // Net -> Game
     pub role: Role,
@@ -93,6 +97,12 @@ pub struct SharedBridge {
     pub host_clock_seq: u32,
     pub inbound_transfers: Vec<(u32, i64, String)>,
     pub engine_cmds: Vec<MenuCommand>,
+    /// PvP on (coop.ini `pvp`).
+    pub pvp_enabled: bool,
+    /// Show Player 2 as the game's story Jason/Lucia instead of a spawned ped.
+    pub partner_story: bool,
+    /// PvP hits Player 2 landed on us: (hit id, share of max health, fatal).
+    pub inbound_hits: Vec<(u32, f32, bool)>,
 }
 
 impl SharedBridge {
@@ -133,6 +143,8 @@ impl SharedBridge {
             restore_settled: false,
             log_events: Vec::new(),
             outbound_transfers: Vec::new(),
+            local_dead: false,
+            outbound_hits: Vec::new(),
 
             role: Role::Host,
             local_player_name: String::new(),
@@ -148,6 +160,9 @@ impl SharedBridge {
             host_clock_seq: 0,
             inbound_transfers: Vec::new(),
             engine_cmds: Vec::new(),
+            pvp_enabled: true,
+            partner_story: false,
+            inbound_hits: Vec::new(),
         }
     }
 
@@ -324,7 +339,46 @@ struct EngineRuntime {
     p2_veh_blip: i32,
     p2_veh_spawner: AsyncSpawnJob,
     p2_veh_spawn_cooldown: u32,
+
+    // Visibility & PvP
+    pvp: bool,
+    partner_story: bool,
+    /// Puppet health we restore to after each counted hit (`None` = not read yet).
+    p2_hp_ref: Option<i32>,
+    p2_hp_max: i32,
+    /// No damage is counted before this frame (fresh spawn / teleport settles first).
+    p2_dmg_grace_until: u64,
+    /// Frame the puppet died (shown as a body until Player 2 is alive again).
+    p2_dead_since: Option<u64>,
+    /// Player 2's own game told us they are dead (FLAG_DEAD).
+    p2_remote_dead: bool,
+    next_hit_id: u32,
+    /// Hit ids already applied (the sender sends each twice).
+    recent_hit_ids: std::collections::VecDeque<u32>,
+    /// Damage dealt / taken since the last log line, for one summary line a second.
+    pvp_dealt_pct: f32,
+    pvp_taken_pct: f32,
+    pvp_last_log_frame: u64,
+    local_dead_prev: bool,
+    /// After a stuck "dead" flag forced a rebuild: ignore it until it clears once.
+    p2_ignore_remote_dead: bool,
+    /// Player 2's earlier bodies, left where they fell (oldest first).
+    p2_corpses: Vec<Entity>,
+    /// Earliest frame we may move ourselves off a driver seat Player 2 already holds.
+    driver_yield_after: u64,
 }
+
+/// Bodies of Player 2 kept in the world at once.
+const MAX_P2_CORPSES: usize = 3;
+
+/// Frames after a puppet appears, jumps or is seated before its health changes count as hits.
+const P2_DMG_GRACE_FRAMES: u64 = 45;
+/// A dead puppet waits at least this long before Player 2 gets a new body (~3 s)...
+const P2_DEAD_HOLD_MIN_FRAMES: u64 = 90;
+/// ...and at most this long if their game never says they are alive again (~30 s).
+const P2_DEAD_HOLD_MAX_FRAMES: u64 = 900;
+/// Hits only count when we are this close to the puppet (metres).
+const PVP_MAX_RANGE_M: f32 = 120.0;
 
 pub fn install_engine_hook(
     base: usize,
@@ -445,6 +499,26 @@ pub fn install_engine_hook(
             p2_veh_blip: 0,
             p2_veh_spawner: AsyncSpawnJob::new(),
             p2_veh_spawn_cooldown: 0,
+            pvp: true,
+            partner_story: false,
+            p2_hp_ref: None,
+            p2_hp_max: 200,
+            p2_dmg_grace_until: 0,
+            p2_dead_since: None,
+            p2_remote_dead: false,
+            // Random start, so ids from a restarted game don't look like repeats.
+            next_hit_id: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos() | 1)
+                .unwrap_or(1),
+            recent_hit_ids: std::collections::VecDeque::with_capacity(64),
+            pvp_dealt_pct: 0.0,
+            pvp_taken_pct: 0.0,
+            pvp_last_log_frame: 0,
+            local_dead_prev: false,
+            p2_ignore_remote_dead: false,
+            p2_corpses: Vec::new(),
+            driver_yield_after: 0,
         };
 
         if let Ok(mut guard) = ENGINE.lock() {
@@ -578,17 +652,22 @@ impl EngineRuntime {
             host_clock_seq,
             inbound_transfers,
             cmds,
+            inbound_hits,
         ) = match SHARED.try_lock() {
             Ok(mut sh) => {
                 if !self.elected_logged {
                     self.elected_logged = true;
                     sh.elected_thread = self.chosen_thread;
+                    let key = overlay::menu_key_name();
                     sh.push_event(format!(
-                        "ELECTED PRIMARY SCRIPT THREAD id={} — live in-world co-op v3 ACTIVE! Press F5 for Menu.",
-                        self.chosen_thread
+                        "ELECTED PRIMARY SCRIPT THREAD id={} — live in-world co-op v3 ACTIVE! Press {} for Menu.",
+                        self.chosen_thread, key
                     ));
-                    overlay::set_toast("Co-op Ready! Press F5 to open Co-op Menu");
+                    overlay::set_toast(format!("Co-op Ready! Press {} to open Co-op Menu", key));
                 }
+                self.pvp = sh.pvp_enabled;
+                self.partner_story = sh.partner_story;
+                let hits = std::mem::take(&mut sh.inbound_hits);
                 let txs = std::mem::take(&mut sh.inbound_transfers);
                 let cmds = std::mem::take(&mut sh.engine_cmds);
                 let restore = sh
@@ -608,6 +687,7 @@ impl EngineRuntime {
                     sh.host_clock_seq,
                     txs,
                     cmds,
+                    hits,
                 )
             }
             Err(_) => return,
@@ -771,6 +851,19 @@ impl EngineRuntime {
             }
         }
 
+        let local_dead = has_live_player && self.natives.is_entity_dead(me);
+        if local_dead != self.local_dead_prev {
+            self.local_dead_prev = local_dead;
+            events.push(if local_dead {
+                "You died (Player 2 sees your puppet fall)".to_string()
+            } else {
+                "You are back on your feet".to_string()
+            });
+        }
+        if !peer_connected {
+            self.recent_hit_ids.clear();
+        }
+
         // 2. Refresh live wallet balances & detect live clothing changes periodically
         let local_clock = self.natives.get_clock_hms();
         if self.frames_run % 60 == 1 {
@@ -883,6 +976,33 @@ impl EngineRuntime {
                     Err(e) => {
                         events.push(format!("Cash receive #{} failed: {}", tid, e));
                     }
+                }
+            }
+        }
+
+        // 4b. PvP: hits Player 2 landed on our puppet in THEIR game hurt us here.
+        let mut outbound_hits: Vec<(u32, f32, bool)> = Vec::new();
+        if self.pvp && peer_connected && has_live_player && !local_dead {
+            for (hit_id, frac, fatal) in inbound_hits {
+                if self.recent_hit_ids.contains(&hit_id) {
+                    continue;
+                }
+                if self.recent_hit_ids.len() >= 64 {
+                    self.recent_hit_ids.pop_front();
+                }
+                self.recent_hit_ids.push_back(hit_id);
+                let Some(hp) = self.natives.get_entity_health(me) else {
+                    continue;
+                };
+                let max = self.natives.get_entity_max_health(me).unwrap_or(200);
+                let dmg = ((frac * max as f32).round() as i32).max(1);
+                let new_hp = if fatal { 0 } else { (hp - dmg).max(0) };
+                self.natives.set_entity_health(me, new_hp);
+                self.pvp_taken_pct += frac * 100.0;
+                if fatal {
+                    let who = if peer_name.is_empty() { "Player 2" } else { peer_name.as_str() };
+                    overlay::set_toast(format!("{} took you down!", who));
+                    events.push(format!("PvP: {} took you down (health {} -> 0)", who, hp));
                 }
             }
         }
@@ -1021,11 +1141,30 @@ impl EngineRuntime {
                 remote_vehicle.as_ref(),
                 remote_outfit.as_ref(),
                 p2_ident_stable,
+                local_pos,
+                local_dead,
                 &mut events,
+                &mut outbound_hits,
             );
         }
         if self.frames_run % 120 == 0 {
             self.prune_my_vehicle_ids();
+        }
+        // One PvP summary line a second instead of one per bullet.
+        if self.frames_run.saturating_sub(self.pvp_last_log_frame) >= 30
+            && (self.pvp_dealt_pct > 0.0 || self.pvp_taken_pct > 0.0)
+        {
+            self.pvp_last_log_frame = self.frames_run;
+            events.push(format!(
+                "PvP: you dealt {:.0}% / took {:.0}% of max health",
+                self.pvp_dealt_pct, self.pvp_taken_pct
+            ));
+            if self.pvp_taken_pct > 0.0 {
+                let who = if peer_name.is_empty() { "Player 2" } else { peer_name.as_str() };
+                overlay::set_toast(format!("{} hit you (-{:.0}%)", who, self.pvp_taken_pct));
+            }
+            self.pvp_dealt_pct = 0.0;
+            self.pvp_taken_pct = 0.0;
         }
 
         // 9. Push updated state back to SharedBridge
@@ -1047,6 +1186,12 @@ impl EngineRuntime {
             sh.local_vehicle = local_veh_state;
             sh.local_clock = local_clock;
             sh.local_profile = prof_sync;
+            sh.local_dead = local_dead;
+            for h in outbound_hits {
+                if sh.outbound_hits.len() < 64 {
+                    sh.outbound_hits.push(h);
+                }
+            }
             // Queue this frame so the network thread sends every fresh capture exactly once,
             // stamped with the time the game actually read it (not when it was sent).
             let player = build_local_player_packet(0, capture_ms as u32, &sh);
@@ -1539,16 +1684,37 @@ impl EngineRuntime {
     /// was wearing it, and leaves a story protagonist to the game.
     fn release_p2_ped(&mut self) {
         self.natives.remove_blip(&mut self.p2_ped_blip);
+        let was_dead = self.p2_dead_since.is_some();
         if self.p2_ped.is_valid() && self.natives.does_entity_exist(self.p2_ped) {
             if !self.p2_is_perschar {
-                self.natives.delete_ped(self.p2_ped);
+                if was_dead {
+                    // Leave the body where it fell (it is a mission entity, so the game
+                    // keeps it); only the oldest ones go.
+                    self.p2_corpses.push(self.p2_ped);
+                    while self.p2_corpses.len() > MAX_P2_CORPSES {
+                        let old = self.p2_corpses.remove(0);
+                        if self.natives.does_entity_exist(old) {
+                            self.natives.delete_ped(old);
+                        }
+                    }
+                } else {
+                    self.natives.delete_ped(self.p2_ped);
+                }
             } else if self.p2_ped == self.saved_story_ped {
                 self.natives.clear_ped_tasks_immediately(self.p2_ped);
                 self.natives.set_entity_visible(self.p2_ped, false);
                 self.natives.set_entity_collision(self.p2_ped, false);
                 self.natives.freeze_entity_position(self.p2_ped, true);
+            } else if was_dead && self.p2_perschar_hash != 0 {
+                // A dead story protagonist: let the game give back a living one.
+                let pc = self.natives.create_persistent_character(self.p2_perschar_hash);
+                if self.natives.is_persistent_character_valid(pc) {
+                    self.natives.force_despawn_perschar(pc);
+                }
             }
         }
+        self.p2_dead_since = None;
+        self.p2_hp_ref = None;
         self.p2_ped = Entity::NONE;
         self.p2_is_perschar = false;
         self.p2_perschar_hash = 0;
@@ -1558,6 +1724,174 @@ impl EngineRuntime {
         self.p2_last_task_target = None;
         self.p2_last_moving = false;
         self.p2_last_weapon = 0;
+    }
+
+    /// Called once a puppet ped exists: shown, hittable when PvP is on, and given a short
+    /// grace period before its health changes count as hits.
+    fn puppet_ready(&mut self, ped: Entity) {
+        self.natives.set_entity_visible(ped, true);
+        self.natives.reset_entity_alpha(ped);
+        self.natives.set_entity_invincible(ped, !self.pvp);
+        self.p2_hp_ref = None;
+        self.p2_dead_since = None;
+        self.p2_dmg_grace_until = self.frames_run + P2_DMG_GRACE_FRAMES;
+    }
+
+    /// Every frame for a live puppet: keep it drawn, mirror Player 2's death, turn our hits
+    /// on it into PvP damage for their game, and bring it back after it died.
+    #[allow(clippy::too_many_arguments)]
+    fn tick_puppet_health(
+        &mut self,
+        local_me: Entity,
+        local_pos: [f32; 3],
+        local_dead: bool,
+        remote_player: Option<&PlayerState>,
+        p2_in_veh: bool,
+        events: &mut Vec<String>,
+        outbound_hits: &mut Vec<(u32, f32, bool)>,
+    ) {
+        let ped = self.p2_ped;
+        let frame = self.frames_run;
+
+        // Visibility watchdog: the game may hide a ped it manages again after we showed it.
+        self.natives.set_entity_visible(ped, true);
+        if frame % 30 == 0 {
+            self.natives.reset_entity_alpha(ped);
+            if self.p2_dead_since.is_none() {
+                self.natives.set_entity_invincible(ped, !self.pvp);
+            }
+        }
+        if self.p2_veh.is_valid() && frame % 10 == 0 && self.natives.does_entity_exist(self.p2_veh) {
+            self.natives.set_entity_visible(self.p2_veh, true);
+        }
+
+        // Their game says they are dead / alive.
+        let flag_dead = remote_player
+            .map(|r| (r.flags & FLAG_DEAD) != 0)
+            .unwrap_or(false);
+        if !flag_dead {
+            self.p2_ignore_remote_dead = false;
+        }
+        let remote_dead = flag_dead && !self.p2_ignore_remote_dead;
+        if remote_dead && !self.p2_remote_dead {
+            events.push("Player 2 died in their game".to_string());
+        }
+        self.p2_remote_dead = remote_dead;
+
+        if let Some(since) = self.p2_dead_since {
+            let held = frame.saturating_sub(since);
+            let back = !remote_dead && held >= P2_DEAD_HOLD_MIN_FRAMES;
+            if back || held >= P2_DEAD_HOLD_MAX_FRAMES {
+                if !back {
+                    // Their "dead" never cleared: don't kill the next body for it.
+                    self.p2_ignore_remote_dead = true;
+                }
+                events.push("Player 2 is back - leaving their body and spawning a new one".to_string());
+                self.release_p2_ped();
+                self.p2_rebuilds += 1;
+            }
+            return;
+        }
+
+        if remote_dead {
+            // Died in their game (to anyone): the puppet falls too.
+            self.natives.set_entity_invincible(ped, false);
+            self.natives.set_entity_health(ped, 0);
+            self.p2_dead_since = Some(frame);
+            return;
+        }
+
+        if frame < self.p2_dmg_grace_until {
+            self.p2_hp_ref = None;
+            return;
+        }
+        let Some(hp) = self.natives.get_entity_health(ped) else {
+            return;
+        };
+        let Some(href) = self.p2_hp_ref else {
+            self.p2_hp_ref = Some(hp);
+            self.p2_hp_max = self
+                .natives
+                .get_entity_max_health(ped)
+                .unwrap_or(hp)
+                .max(1);
+            return;
+        };
+        if hp >= href {
+            self.p2_hp_ref = Some(hp);
+            return;
+        }
+
+        let dead = hp <= 0 || self.natives.is_entity_dead(ped);
+        let near = self
+            .natives
+            .get_entity_coords(ped)
+            .map(|p| dist3(p.to_arr(), local_pos) <= PVP_MAX_RANGE_M)
+            .unwrap_or(false);
+        let falling = remote_player.map(|r| r.vel[2] < -6.0).unwrap_or(false);
+        // Ours to report only when we could have done it: alive, in range, them on foot and
+        // not falling (their own game already hurts them for falls and crashes).
+        let ours = self.pvp && near && !local_dead && !p2_in_veh && !falling && local_me.is_valid();
+        if ours {
+            let frac = ((href - hp) as f32 / self.p2_hp_max as f32).clamp(0.0, 1.0);
+            let id = self.next_hit_id;
+            self.next_hit_id = self.next_hit_id.wrapping_add(1).max(1);
+            outbound_hits.push((id, frac, dead));
+            self.pvp_dealt_pct += frac * 100.0;
+        }
+        if dead {
+            self.p2_dead_since = Some(frame);
+            if ours {
+                overlay::set_toast("You took Player 2 down!");
+                events.push("PvP: you took Player 2 down".to_string());
+            }
+        } else {
+            // Their real health lives in their game; keep the puppet topped up so it only
+            // falls when they do.
+            self.natives.set_entity_health(ped, href);
+            // If the game didn't take the new health, accept the lower value as the new
+            // baseline: each loss must be counted once, never again every frame.
+            let after = self.natives.get_entity_health(ped).unwrap_or(hp);
+            if after < href {
+                self.p2_hp_ref = Some(after);
+            }
+        }
+    }
+
+    /// Two players, one car, both on the driver seat (one jacked the other's puppet):
+    /// the joiner moves to a free passenger seat, so nobody is thrown out and the host drives.
+    fn resolve_driver_conflict(
+        &mut self,
+        local_me: Entity,
+        car: Entity,
+        remote_seat: i32,
+        events: &mut Vec<String>,
+    ) {
+        if self.role != Role::Join || remote_seat != -1 || self.frames_run < self.driver_yield_after {
+            return;
+        }
+        if !self.natives.is_ped_in_any_vehicle(local_me)
+            || self.natives.get_vehicle_ped_is_using(local_me) != car
+            || self.natives.get_ped_in_vehicle_seat(car, -1) != local_me
+        {
+            return;
+        }
+        // A seat that is empty or holds Player 2's puppet (in a two-seater the puppet may sit
+        // in the only passenger seat: we swap, and the puppet is put back on the wheel below).
+        let free = [0, 1, 2].into_iter().find(|&s| {
+            let who = self.natives.get_ped_in_vehicle_seat(car, s);
+            !who.is_valid() || who == self.p2_ped || !self.natives.does_entity_exist(who)
+        });
+        self.driver_yield_after = self.frames_run + 60;
+        if let Some(seat) = free {
+            self.natives.set_ped_into_vehicle(local_me, car, seat);
+            self.p2_dmg_grace_until = self.frames_run + P2_DMG_GRACE_FRAMES;
+            overlay::set_toast("The host is driving - you ride as passenger");
+            events.push(format!(
+                "Both on the driver seat of one car: moved you to seat {} (host drives)",
+                seat
+            ));
+        }
     }
 
     fn current_body(&self) -> PuppetBody {
@@ -1576,7 +1910,13 @@ impl EngineRuntime {
         } else {
             model_key(DEFAULT_P2_PED_MODEL)
         };
-        if !rules::is_story_char(rp.char_hash) || rp.char_hash == self.local_char_hash {
+        // Default: a ped we spawn ourselves. The game's own story Jason/Lucia can stay
+        // hidden by the game whatever we do (players saw only a name tag), so that body
+        // is only used when chosen in the menu / coop.ini (partner_body = story).
+        if !self.partner_story
+            || !rules::is_story_char(rp.char_hash)
+            || rp.char_hash == self.local_char_hash
+        {
             return PuppetBody::Model(model);
         }
         if let Some((h, f)) = self.p2_perschar_unavail {
@@ -1984,7 +2324,10 @@ impl EngineRuntime {
         remote_vehicle: Option<&VehicleState>,
         remote_outfit: Option<&OutfitSync>,
         ident_stable: bool,
+        local_pos: [f32; 3],
+        local_dead: bool,
         events: &mut Vec<String>,
+        outbound_hits: &mut Vec<(u32, f32, bool)>,
     ) {
         // --- A. Player 2's body (puppet ped: their Jason/Lucia, or a ped of their model) ---
         let p2_alive = self.p2_ped.is_valid() && self.natives.does_entity_exist(self.p2_ped);
@@ -1992,6 +2335,8 @@ impl EngineRuntime {
             self.p2_ped = Entity::NONE;
             self.p2_is_perschar = false;
             self.p2_perschar_hash = 0;
+            self.p2_dead_since = None;
+            self.p2_hp_ref = None;
             self.natives.remove_blip(&mut self.p2_ped_blip);
         }
 
@@ -2019,10 +2364,12 @@ impl EngineRuntime {
                 self.p2_same_char_notified = false;
             }
 
-            // Rebuild only once their character/model has held for a moment.
+            // Rebuild only once their character/model has held for a moment (not while the
+            // puppet lies dead: that body is handled by the PvP/death code).
             if p2_alive
                 && ident_stable
                 && !same_story_char
+                && self.p2_dead_since.is_none()
                 && self.p2_perschar_job.is_none()
                 && !self.p2_ped_spawner.is_busy()
             {
@@ -2111,6 +2458,7 @@ impl EngineRuntime {
                             }
                         }
                         self.p2_ped = ped;
+                        self.puppet_ready(ped);
                         self.p2_is_perschar = true;
                         self.p2_perschar_hash = char_hash;
                         self.p2_ped_model_key = self.natives.get_entity_model(ped);
@@ -2185,6 +2533,7 @@ impl EngineRuntime {
                                 }
                             }
                             self.p2_ped = new_ped;
+                            self.puppet_ready(new_ped);
                             self.p2_is_perschar = true;
                             self.p2_perschar_hash = char_hash;
                             self.p2_last_moving = false;
@@ -2223,6 +2572,7 @@ impl EngineRuntime {
                 self.natives.harden_puppet_ped(ped);
                 self.natives.give_basic_weapon_loadout(ped);
                 self.p2_ped = ped;
+                self.puppet_ready(ped);
                 self.p2_ped_model_key = actual_key;
                 self.p2_is_perschar = false;
                 self.p2_perschar_hash = 0;
@@ -2441,6 +2791,23 @@ impl EngineRuntime {
             }
         }
 
+        // --- D. Visibility watchdog, Player 2's death and PvP damage ---
+        if p2_ok {
+            self.tick_puppet_health(
+                local_me,
+                local_pos,
+                local_dead,
+                remote_player,
+                p2_in_veh,
+                events,
+                outbound_hits,
+            );
+        }
+        let p2_ok = p2_ok
+            && self.p2_ped.is_valid()
+            && self.p2_dead_since.is_none()
+            && self.natives.does_entity_exist(self.p2_ped);
+
         if p2_ok {
             if let Some(rp) = remote_player {
                 self.p2_moves += 1;
@@ -2449,15 +2816,18 @@ impl EngineRuntime {
                     self.p2_last_task_target = None;
                     self.p2_last_moving = false;
                     let wanted = remote_vehicle.map(|v| v.seat_index as i32).unwrap_or(-1);
+                    self.resolve_driver_conflict(local_me, car, wanted, events);
                     if let Some(seat) = self.pick_seat(car, wanted) {
                         if self.natives.get_ped_in_vehicle_seat(car, seat) != self.p2_ped {
                             self.natives.set_ped_into_vehicle(self.p2_ped, car, seat);
+                            self.p2_dmg_grace_until = self.frames_run + P2_DMG_GRACE_FRAMES;
                         }
                     }
                 } else if is_valid_world_pos(rp.pos) {
                     if self.natives.is_ped_in_any_vehicle(self.p2_ped) {
                         self.natives.task_leave_any_vehicle(self.p2_ped);
                         self.p2_last_task_target = None;
+                        self.p2_dmg_grace_until = self.frames_run + P2_DMG_GRACE_FRAMES;
                     } else {
                         let cur = self
                             .natives
@@ -2479,6 +2849,8 @@ impl EngineRuntime {
                             self.natives.set_entity_heading(self.p2_ped, rp.heading);
                             self.p2_last_task_target = None;
                             self.p2_last_moving = false;
+                            // A teleport can land with a bump: not a hit.
+                            self.p2_dmg_grace_until = self.frames_run + 15;
                         } else if eff_speed > 0.18 || dist_xy > 0.30 {
                             // Continuous RAGE 9 moveBlendRatio: 1.0 = walk, 2.0 = jog, 3.0 = sprint
                             let mut blend = if (rp.flags & FLAG_SPRINTING) != 0 || eff_speed > 4.4 {
@@ -2619,6 +2991,14 @@ impl EngineRuntime {
         }
         self.p2_veh_remote_id = 0;
         self.p2_veh_pending_id = 0;
+        self.p2_remote_dead = false;
+        self.p2_ignore_remote_dead = false;
+        for body in std::mem::take(&mut self.p2_corpses) {
+            if self.natives.does_entity_exist(body) {
+                self.natives.delete_ped(body);
+                removed = true;
+            }
+        }
         if removed {
             events.push("Peer disconnected — cleaned up Player 2 entities & blips.".to_string());
         }
@@ -2658,6 +3038,9 @@ pub fn build_local_player_packet(seq: u32, tick_ms: u32, sh: &SharedBridge) -> P
         };
         if !sh.local_in_vehicle && sh.local_speed > 4.8 {
             flags |= FLAG_SPRINTING;
+        }
+        if sh.local_dead {
+            flags |= FLAG_DEAD;
         }
         PlayerState {
             seq,

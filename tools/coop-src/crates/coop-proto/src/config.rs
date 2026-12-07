@@ -31,6 +31,87 @@ pub struct CoopConfig {
     pub sync_host_save: bool,
     pub player_name: String,
     pub log_level: LogLevel,
+    /// PvP: your hits on the other player's puppet hurt them in their game (and theirs hurt you).
+    pub pvp: bool,
+    /// How the other player is shown: `false` = a freshly spawned ped of their model (always
+    /// drawn), `true` = the game's own story Jason/Lucia (the game may keep that one hidden).
+    pub partner_story: bool,
+    /// Hotkeys as Windows virtual-key codes (0 = off). Defaults avoid larp's own F5-F10 keys.
+    pub key_menu: u8,
+    pub key_debug: u8,
+    pub key_cash: u8,
+    pub key_car: u8,
+    pub key_log: u8,
+}
+
+/// Default hotkeys. larp itself uses F5 (on-foot), F6 (cursor), F7 (first person),
+/// F8 (camera), F9 (perf panel) and F10 (settings), so the mod stays off those.
+pub const DEFAULT_KEY_MENU: u8 = 0x73; // F4
+pub const DEFAULT_KEY_DEBUG: u8 = 0x24; // Home
+pub const DEFAULT_KEY_CASH: u8 = 0x21; // Page Up
+pub const DEFAULT_KEY_CAR: u8 = 0x22; // Page Down
+pub const DEFAULT_KEY_LOG: u8 = 0x23; // End
+
+/// Parses a key name (`F4`, `HOME`, `PAGEUP`, `INSERT`, `NUM5`, `K`, `none`, or a number)
+/// into a virtual-key code. `Some(0)` = explicitly off, `None` = not understood.
+pub fn parse_key_name(raw: &str) -> Option<u8> {
+    let v = raw.trim().to_ascii_uppercase().replace([' ', '_', '-'], "");
+    let code = match v.as_str() {
+        "" | "NONE" | "OFF" | "0" => 0,
+        "INSERT" | "INS" => 0x2D,
+        "DELETE" | "DEL" => 0x2E,
+        "HOME" => 0x24,
+        "END" => 0x23,
+        "PAGEUP" | "PGUP" => 0x21,
+        "PAGEDOWN" | "PGDN" => 0x22,
+        "PAUSE" => 0x13,
+        "SCROLLLOCK" => 0x91,
+        _ => {
+            if let Some(n) = v.strip_prefix('F').and_then(|n| n.parse::<u8>().ok()) {
+                if (1..=12).contains(&n) {
+                    0x6F + n
+                } else {
+                    return None;
+                }
+            } else if let Some(n) = v
+                .strip_prefix("NUMPAD")
+                .or_else(|| v.strip_prefix("NUM"))
+                .and_then(|n| n.parse::<u8>().ok())
+            {
+                if n <= 9 {
+                    0x60 + n
+                } else {
+                    return None;
+                }
+            } else if v.len() == 1 && v.as_bytes()[0].is_ascii_alphanumeric() {
+                v.as_bytes()[0]
+            } else if let Some(hex) = v.strip_prefix("0X") {
+                u8::from_str_radix(hex, 16).ok()?
+            } else {
+                v.parse::<u8>().ok()?
+            }
+        }
+    };
+    Some(code)
+}
+
+/// Display name for a virtual-key code (inverse of [`parse_key_name`]).
+pub fn key_name(code: u8) -> String {
+    match code {
+        0 => "none".to_string(),
+        0x2D => "Insert".to_string(),
+        0x2E => "Delete".to_string(),
+        0x24 => "Home".to_string(),
+        0x23 => "End".to_string(),
+        0x21 => "PageUp".to_string(),
+        0x22 => "PageDown".to_string(),
+        0x13 => "Pause".to_string(),
+        0x91 => "ScrollLock".to_string(),
+        0x70..=0x7B => format!("F{}", code - 0x6F),
+        0x60..=0x69 => format!("Num{}", code - 0x60),
+        b'0'..=b'9' | b'A'..=b'Z' => (code as char).to_string(),
+        other => format!("0x{:02X}", other),
+    }
 }
 
 impl Default for CoopConfig {
@@ -47,6 +128,13 @@ impl Default for CoopConfig {
             sync_host_save: true,
             player_name: "Host".to_string(),
             log_level: LogLevel::Info,
+            pvp: true,
+            partner_story: false,
+            key_menu: DEFAULT_KEY_MENU,
+            key_debug: DEFAULT_KEY_DEBUG,
+            key_cash: DEFAULT_KEY_CASH,
+            key_car: DEFAULT_KEY_CAR,
+            key_log: DEFAULT_KEY_LOG,
         }
     }
 }
@@ -161,8 +249,43 @@ impl CoopConfig {
                     "debug" | "trace" => cfg.log_level = LogLevel::Debug,
                     _ => {}
                 },
+                "pvp" | "friendly_fire" => cfg.pvp = is_on(val),
+                "partner_body" | "p2_body" => match val.to_ascii_lowercase().as_str() {
+                    "story" | "character" | "perschar" => cfg.partner_story = true,
+                    "spawned" | "spawn" | "ped" | "npc" | "model" => cfg.partner_story = false,
+                    _ => {}
+                },
+                "menu_key" | "key_menu" => {
+                    if let Some(k) = parse_key_name(val) {
+                        cfg.key_menu = k;
+                    }
+                }
+                "debug_key" | "key_debug" => {
+                    if let Some(k) = parse_key_name(val) {
+                        cfg.key_debug = k;
+                    }
+                }
+                "cash_key" | "key_cash" => {
+                    if let Some(k) = parse_key_name(val) {
+                        cfg.key_cash = k;
+                    }
+                }
+                "car_key" | "key_car" => {
+                    if let Some(k) = parse_key_name(val) {
+                        cfg.key_car = k;
+                    }
+                }
+                "log_key" | "key_log" => {
+                    if let Some(k) = parse_key_name(val) {
+                        cfg.key_log = k;
+                    }
+                }
                 _ => {}
             }
+        }
+        // The menu must stay reachable: "none" for it falls back to the default.
+        if cfg.key_menu == 0 {
+            cfg.key_menu = DEFAULT_KEY_MENU;
         }
         cfg
     }
@@ -183,9 +306,11 @@ impl CoopConfig {
             LogLevel::Info => "info",
             LogLevel::Debug => "debug",
         };
+        let pvp = if self.pvp { "on" } else { "off" };
+        let body = if self.partner_story { "story" } else { "spawned" };
         format!(
             "; larp 2-Player Free-Roam Co-op configuration\r\n\
-             ; Press F5 in-game to open the Co-op Menu (Connect / Disconnect / Characters / Clothes / Cars / Cash).\r\n\
+             ; Press {menu} in-game to open the Co-op Menu (Connect / Disconnect / Characters / Clothes / Cars / Cash).\r\n\
              \r\n\
              [coop]\r\n\
              role = {role}\r\n\
@@ -198,8 +323,30 @@ impl CoopConfig {
              debug_overlay = {dbg}\r\n\
              sync_host_save = {sync}\r\n\
              player_name = {}\r\n\
-             log_level = {level}\r\n",
-            self.host, self.listen_port, self.token, sanitize_player_name(&self.player_name)
+             log_level = {level}\r\n\
+             \r\n\
+             ; pvp = on: hitting or shooting the other player hurts them in their game.\r\n\
+             pvp = {pvp}\r\n\
+             ; partner_body = spawned (a new ped of their model, always visible) or story\r\n\
+             ; (the game's own Jason/Lucia; the game may keep that one hidden).\r\n\
+             partner_body = {body}\r\n\
+             \r\n\
+             ; Hotkeys (F1-F12, Insert, Delete, Home, End, PageUp, PageDown, Num0-Num9, A-Z, none).\r\n\
+             ; larp itself uses F5-F10, so leave those alone.\r\n\
+             menu_key = {menu}\r\n\
+             debug_key = {debug}\r\n\
+             cash_key = {cash}\r\n\
+             car_key = {car}\r\n\
+             log_key = {logk}\r\n",
+            self.host,
+            self.listen_port,
+            self.token,
+            sanitize_player_name(&self.player_name),
+            menu = key_name(self.key_menu),
+            debug = key_name(self.key_debug),
+            cash = key_name(self.key_cash),
+            car = key_name(self.key_car),
+            logk = key_name(self.key_log),
         )
     }
 }
@@ -268,5 +415,41 @@ log_level = debug
         assert!(!cfg.sync_host_save);
         let again = CoopConfig::parse(&cfg.to_ini_string());
         assert_eq!(again, cfg);
+    }
+
+    #[test]
+    fn pvp_body_and_hotkeys_parse_and_survive_a_rewrite() {
+        // An old coop.ini (no new keys) gets the new defaults.
+        let old = CoopConfig::parse("role = join\nhost = 192.168.1.50:27960\n");
+        assert!(old.pvp);
+        assert!(!old.partner_story);
+        assert_eq!(old.key_menu, DEFAULT_KEY_MENU);
+        assert_eq!(key_name(old.key_menu), "F4");
+
+        let cfg = CoopConfig::parse(
+            "pvp = off\npartner_body = story\nmenu_key = insert\ndebug_key = F11\n\
+             cash_key = none\ncar_key = num7\nlog_key = K\n",
+        );
+        assert!(!cfg.pvp);
+        assert!(cfg.partner_story);
+        assert_eq!(cfg.key_menu, 0x2D);
+        assert_eq!(cfg.key_debug, 0x7A);
+        assert_eq!(cfg.key_cash, 0);
+        assert_eq!(cfg.key_car, 0x67);
+        assert_eq!(cfg.key_log, b'K');
+        assert_eq!(CoopConfig::parse(&cfg.to_ini_string()), cfg);
+
+        // The menu key can't be switched off, and junk keeps the default.
+        let safe = CoopConfig::parse("menu_key = none\ndebug_key = ???\n");
+        assert_eq!(safe.key_menu, DEFAULT_KEY_MENU);
+        assert_eq!(safe.key_debug, DEFAULT_KEY_DEBUG);
+    }
+
+    #[test]
+    fn key_names_roundtrip() {
+        for code in [0x73u8, 0x2D, 0x2E, 0x24, 0x23, 0x21, 0x22, 0x60, 0x69, b'A', b'7', 0x70, 0x7B] {
+            assert_eq!(parse_key_name(&key_name(code)), Some(code), "{}", key_name(code));
+        }
+        assert_eq!(parse_key_name("F13"), None);
     }
 }

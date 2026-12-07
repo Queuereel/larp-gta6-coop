@@ -1,5 +1,19 @@
 ﻿# GTA VI — `larp` 2-Player Free-Roam Co-op Mod & Single-EXE Launcher
 
+> ## Ветка `coop-fix` — исправленный мод для двоих
+>
+> **Первый раз (GitHub Desktop):** File → Clone repository → вкладка URL → `https://github.com/Queuereel/larp-gta6-coop` → Clone.
+> Потом закрой игру и запусти **`УСТАНОВИТЬ-МОД.bat`** в папке репозитория. Он один раз спросит папку Larp и поставит мод в `mods`.
+>
+> **Обновление:** в GitHub Desktop нажми **Fetch origin → Pull origin**, затем снова **`УСТАНОВИТЬ-МОД.bat`** (игра должна быть закрыта).
+> Что нового — в [`prebuilt/VERSION.txt`](prebuilt/VERSION.txt). Мод должен быть одной версии у обоих игроков.
+>
+> - Меню co-op: **F4** (меняется в `mods\coop.ini`, ключ `menu_key`). Пока меню открыто, игра не получает клавиатуру и мышь.
+> - Чтобы и геймпад не дёргал игру в меню, добавь в свой `.bat`-лаунчер строку `set "LARP_TRAINER=1"` (перед запуском `larp.exe`).
+> - Не нажимай в лаунчере пака **Update Mod (Google Drive)** и не включай авто-установку мода: они вернут старую версию.
+> - Откатиться: в `Larp\mods` удали `coop_mod.dll` и переименуй `coop_mod.dll.original` в `coop_mod.dll`.
+
+
 A 2-player online free-roam co-op mod (`coop_mod.dll`), live Player 2 companion bot (`coop-bot.exe`), and standalone single-file launcher (`GTA6-Coop-Launcher.exe`) for **GTA VI Xbox Series `v1.0.2.1`** running on `larp` (NVIDIA & AMD).
 
 ## Features (v4.0.0)

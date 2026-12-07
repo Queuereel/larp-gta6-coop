@@ -13,3 +13,7 @@ options.ini
 *.dll
 *.zip
 *.log
+
+# coop-fix: the prebuilt mod DLL is shipped so friends can just pull
+!prebuilt/coop_mod.dll
+prebuilt/install-path.txt

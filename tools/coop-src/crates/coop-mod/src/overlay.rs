@@ -1,9 +1,10 @@
+use crate::input_block;
 use crate::win32;
 use coop_proto::config::Role;
 use coop_proto::hash::{char_display_name, NPC_PED_PRESETS, VEHICLE_PRESETS, WEAPON_LOADOUTS};
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -87,6 +88,8 @@ struct WndClassExW {
     h_icon_sm: *mut c_void,
 }
 
+// input_block.rs declares PeekMessageW with its own MSG type; the layout is the same.
+#[allow(clashing_extern_declarations)]
 #[link(name = "user32")]
 extern "system" {
     fn RegisterClassExW(lpwcx: *const WndClassExW) -> u16;
@@ -232,6 +235,44 @@ pub enum MenuCommand {
     /// Fail-safe: throws away Player 2's buffered movement so it re-syncs from fresh packets.
     ResyncPeer,
     LogStatus,
+
+    // PvP & partner body (handled by the network thread: they change coop.ini)
+    TogglePvp,
+    TogglePartnerBody,
+}
+
+/// Hotkeys the overlay thread polls (virtual-key codes, set from coop.ini).
+static MENU_KEY: AtomicI32 = AtomicI32::new(0x73);
+static DEBUG_KEY: AtomicI32 = AtomicI32::new(0x24);
+static LOG_KEY: AtomicI32 = AtomicI32::new(0x23);
+static CASH_KEY: AtomicI32 = AtomicI32::new(0x21);
+static CAR_KEY: AtomicI32 = AtomicI32::new(0x22);
+
+/// Sets the hotkeys (from coop.ini). 0 = off (the menu key is never 0).
+pub fn set_hotkeys(menu: u8, debug: u8, cash: u8, car: u8, log: u8) {
+    MENU_KEY.store(if menu == 0 { 0x73 } else { menu as i32 }, Ordering::Relaxed);
+    DEBUG_KEY.store(debug as i32, Ordering::Relaxed);
+    CASH_KEY.store(cash as i32, Ordering::Relaxed);
+    CAR_KEY.store(car as i32, Ordering::Relaxed);
+    LOG_KEY.store(log as i32, Ordering::Relaxed);
+}
+
+fn key_label(code: &AtomicI32) -> String {
+    coop_proto::config::key_name(code.load(Ordering::Relaxed) as u8)
+}
+
+pub fn menu_key_name() -> String {
+    key_label(&MENU_KEY)
+}
+
+fn hotkey_footer() -> String {
+    format!(
+        "{} Send $1k | {} Car | {} Log | {} Debug Panel",
+        key_label(&CASH_KEY),
+        key_label(&CAR_KEY),
+        key_label(&LOG_KEY),
+        key_label(&DEBUG_KEY)
+    )
 }
 
 /// Live network numbers shown on the debug panel and the Network page.
@@ -288,6 +329,8 @@ pub struct MenuSnapshot {
     pub toast_until: Option<Instant>,
     pub show_debug_panel: bool,
     pub net: NetDebug,
+    pub pvp_enabled: bool,
+    pub partner_story: bool,
 }
 
 impl Default for MenuSnapshot {
@@ -318,10 +361,12 @@ impl Default for MenuSnapshot {
             p2_save_active: false,
             natives_bound: 0,
             wardrobe_items: Vec::new(),
-            toast: "Press F5 anytime to open Co-op Menu".to_string(),
+            toast: "Press the co-op menu key (F4) to open the Co-op Menu".to_string(),
             toast_until: None,
             show_debug_panel: false,
             net: NetDebug::default(),
+            pvp_enabled: true,
+            partner_story: false,
         }
     }
 }
@@ -361,6 +406,8 @@ fn row_help(page: Page, idx: usize) -> &'static str {
         (Page::Main, 4) => "Live ping, jitter, delay and fail-safe tools.",
         (Page::Main, 5) => "Teleport next to the other player.",
         (Page::Main, 6) => "Start or stop the co-op connection right now.",
+        (Page::Main, 7) => "On: punches and bullets hurt the other player.",
+        (Page::Main, 8) => "Spawned ped is always visible; Story may hide.",
         (Page::Connection, 1) => "Copy a name to the clipboard, then press Enter.",
         (Page::Connection, 2) => "Left/Right switches between Host and Join.",
         (Page::Connection, 3) => "Opens your router port automatically (reconnect).",
@@ -370,7 +417,7 @@ fn row_help(page: Page, idx: usize) -> &'static str {
         (Page::VehicleStorage, 2) => "Left/Right picks a car, Enter summons it.",
         (Page::VehicleStorage, 3) => "Left/Right picks a loadout, Enter equips it.",
         (Page::MoneySave, 0) => "Left/Right picks the amount, Enter sends it.",
-        (Page::Network, 0) => "Small live panel under the badge. Hotkey: F9.",
+        (Page::Network, 0) => "Small live panel under the badge (has a hotkey).",
         (Page::Network, 1) => "Round trip to the other player. Under 80 ms is great.",
         (Page::Network, 2) => "How uneven packet arrival is. Lower is smoother.",
         (Page::Network, 3) => "How far behind P2 is drawn to hide jitter.",
@@ -381,7 +428,7 @@ fn row_help(page: Page, idx: usize) -> &'static str {
         (Page::Network, 8) => "Distance between you and Player 2.",
         (Page::Network, 9) => "Fail-safe: fixes a stuck or rubber-banding P2.",
         (Page::Network, 10) => "Fail-safe: drops the connection immediately.",
-        (Page::Network, 11) => "Writes a full status line to logs (same as F8).",
+        (Page::Network, 11) => "Writes a full status line to logs (has a hotkey).",
         _ => "",
     }
 }
@@ -564,6 +611,19 @@ impl MenuUiState {
                             }
                             .into(),
                             value: if s.net_active { "STOP" } else { "START" }.into(),
+                        },
+                        MenuRow {
+                            label: "PvP: Hit Each Other".into(),
+                            value: if s.pvp_enabled { "< On >" } else { "< Off >" }.into(),
+                        },
+                        MenuRow {
+                            label: format!("Show {} As", peer_lbl),
+                            value: if s.partner_story {
+                                "< Story Character >"
+                            } else {
+                                "< Spawned Ped >"
+                            }
+                            .into(),
                         },
                     ],
                 )
@@ -777,7 +837,7 @@ impl MenuUiState {
                     "NETWORK & DEBUG",
                     vec![
                         MenuRow {
-                            label: "Network Debug Panel  [F9]".into(),
+                            label: format!("Network Debug Panel  [{}]", key_label(&DEBUG_KEY)),
                             value: if s.show_debug_panel { "< On >" } else { "< Off >" }.into(),
                         },
                         MenuRow {
@@ -837,7 +897,7 @@ impl MenuUiState {
                             value: if s.net_active { "STOP" } else { "OFFLINE" }.into(),
                         },
                         MenuRow {
-                            label: "Write Status to Log  [F8]".into(),
+                            label: format!("Write Status to Log  [{}]", key_label(&LOG_KEY)),
                             value: "LOG".into(),
                         },
                     ],
@@ -894,6 +954,8 @@ impl MenuUiState {
                 self.commands.push(MenuCommand::ToggleUpnp);
             }
             (Page::Network, 0) => self.commands.push(MenuCommand::ToggleDebugPanel),
+            (Page::Main, 7) => self.commands.push(MenuCommand::TogglePvp),
+            (Page::Main, 8) => self.commands.push(MenuCommand::TogglePartnerBody),
             (Page::Connection, 4) => {
                 self.commands.push(MenuCommand::ToggleHudBadge);
             }
@@ -949,6 +1011,8 @@ impl MenuUiState {
             }
             (Page::Main, 5) => self.commands.push(MenuCommand::TeleportToPeer),
             (Page::Main, 6) => self.commands.push(MenuCommand::SetNetActive(!self.snap.net_active)),
+            (Page::Main, 7) => self.commands.push(MenuCommand::TogglePvp),
+            (Page::Main, 8) => self.commands.push(MenuCommand::TogglePartnerBody),
 
             (Page::Connection, 0) => {
                 self.commands.push(MenuCommand::SetNetActive(!self.snap.net_active))
@@ -1180,7 +1244,7 @@ unsafe fn paint_debug_panel(hdc: *mut c_void, y_off: i32) {
     SetTextColor(mem_dc, rgb(120, 130, 150));
     draw_text_rect(
         mem_dc,
-        &format!("game {:.0} fps   [F9]", n.game_fps),
+        &format!("game {:.0} fps   [{}]", n.game_fps, key_label(&DEBUG_KEY)),
         200,
         4,
         w - 44,
@@ -1453,7 +1517,7 @@ unsafe fn paint_hud_badge(hdc: *mut c_void, y_off: i32) {
     SetTextColor(mem_dc, rgb(125, 210, 230));
     draw_text_rect(
         mem_dc,
-        "[F5]",
+        &format!("[{}]", key_label(&MENU_KEY)),
         HUD_W - 48,
         0,
         HUD_W - 8,
@@ -1530,8 +1594,8 @@ unsafe fn paint_menu(hdc: *mut c_void) {
 
     let hdr_right = render_data
         .as_ref()
-        .map(|(_, _, _, _, s)| format!("{}  [F5]", s.local_player_name))
-        .unwrap_or_else(|| "v3  [F5]".to_string());
+        .map(|(_, _, _, _, s)| format!("{}  [{}]", s.local_player_name, key_label(&MENU_KEY)))
+        .unwrap_or_else(|| format!("v3  [{}]", key_label(&MENU_KEY)));
     SelectObject(mem_dc, font_sub);
     SetTextColor(mem_dc, rgb(255, 225, 242));
     draw_text_rect(
@@ -1685,14 +1749,14 @@ unsafe fn paint_menu(hdc: *mut c_void) {
             .map(|t| Instant::now() < t)
             .unwrap_or(true);
         let toast_msg = if toast_active && !snap.toast.is_empty() {
-            snap.toast.as_str()
+            snap.toast.clone()
         } else {
-            "F6 Send $1k | F7 Car | F8 Log | F9 Debug Panel"
+            hotkey_footer()
         };
         SetTextColor(mem_dc, rgb(255, 215, 110));
         draw_text_rect(
             mem_dc,
-            toast_msg,
+            &toast_msg,
             12,
             MENU_H - 74,
             MENU_W - 12,
@@ -1711,7 +1775,10 @@ unsafe fn paint_menu(hdc: *mut c_void) {
         SetTextColor(mem_dc, rgb(155, 165, 185));
         draw_text_rect(
             mem_dc,
-            "UP/DN Move | LT/RT Value | ENTER Select | BKSP Back | F5 Hide",
+            &format!(
+                "Arrows/D-pad Move | ENTER/A Select | ESC/B Back | {} Hide",
+                key_label(&MENU_KEY)
+            ),
             12,
             MENU_H - 40,
             MENU_W - 12,
@@ -1852,8 +1919,9 @@ fn run_overlay_loop() {
         }
 
         let mut dirty = false;
-        let f5 = win32::is_key_pressed_edge(win32::VK_F5, &mut f5_down);
-        let f9 = win32::is_key_pressed_edge(win32::VK_F9, &mut f9_down);
+        let f5 = win32::is_key_pressed_edge(MENU_KEY.load(Ordering::Relaxed), &mut f5_down);
+        let dbg_key = DEBUG_KEY.load(Ordering::Relaxed);
+        let f9 = dbg_key != 0 && win32::is_key_pressed_edge(dbg_key, &mut f9_down);
 
         let (menu_visible, compact_h) = if let Ok(mut g) = UI_STATE.lock() {
             if let Some(st) = g.as_mut() {
@@ -1865,12 +1933,28 @@ fn run_overlay_loop() {
                     st.commands.push(MenuCommand::ToggleDebugPanel);
                 }
                 if st.visible {
-                    let up = win32::is_key_down(win32::VK_UP) || win32::is_key_down(win32::VK_NUMPAD8);
-                    let dn = win32::is_key_down(win32::VK_DOWN) || win32::is_key_down(win32::VK_NUMPAD2);
-                    let lt = win32::is_key_down(win32::VK_LEFT) || win32::is_key_down(win32::VK_NUMPAD4);
-                    let rt = win32::is_key_down(win32::VK_RIGHT) || win32::is_key_down(win32::VK_NUMPAD6);
-                    let ok = win32::is_key_down(win32::VK_RETURN) || win32::is_key_down(win32::VK_NUMPAD5);
-                    let bk = win32::is_key_down(win32::VK_BACK) || win32::is_key_down(win32::VK_NUMPAD0);
+                    // Keys the input hold swallows never reach GetAsyncKeyState: ask the hook too.
+                    let key = |vk: i32| win32::is_key_down(vk) || input_block::held(vk);
+                    let pad = input_block::pad_buttons();
+                    let up = key(win32::VK_UP) || key(win32::VK_NUMPAD8) || pad & input_block::PAD_UP != 0;
+                    let dn = key(win32::VK_DOWN) || key(win32::VK_NUMPAD2) || pad & input_block::PAD_DOWN != 0;
+                    let lt = key(win32::VK_LEFT) || key(win32::VK_NUMPAD4) || pad & input_block::PAD_LEFT != 0;
+                    let rt = key(win32::VK_RIGHT) || key(win32::VK_NUMPAD6) || pad & input_block::PAD_RIGHT != 0;
+                    let ok = key(win32::VK_RETURN) || key(win32::VK_NUMPAD5) || pad & input_block::PAD_A != 0;
+                    let bk = key(win32::VK_BACK)
+                        || key(win32::VK_NUMPAD0)
+                        || key(win32::VK_ESCAPE)
+                        || pad & input_block::PAD_B != 0;
+
+                    if f5 {
+                        // Just opened: a key or button already down does not count as a press.
+                        up_down = up;
+                        dn_down = dn;
+                        lt_down = lt;
+                        rt_down = rt;
+                        ok_down = ok;
+                        bk_down = bk;
+                    }
 
                     if up && !up_down {
                         st.on_up();
@@ -1910,6 +1994,9 @@ fn run_overlay_loop() {
         } else {
             (false, 0)
         };
+
+        // Hold the game's keyboard, mouse and (with LARP_TRAINER=1) pad menu buttons while open.
+        input_block::set_menu_open(menu_visible, MENU_KEY.load(Ordering::Relaxed));
 
         let hud_enabled = compact_h > 0;
         let game_rect = if menu_visible || hud_enabled {
@@ -2017,6 +2104,7 @@ fn run_overlay_loop() {
         std::thread::sleep(Duration::from_millis(16));
     }
 
+    input_block::shutdown();
     unsafe {
         DestroyWindow(hwnd);
     }

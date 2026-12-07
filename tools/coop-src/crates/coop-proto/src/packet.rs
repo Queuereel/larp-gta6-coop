@@ -10,6 +10,8 @@ pub const FLAG_AIMING: u32 = 1 << 2;
 pub const FLAG_FIRING: u32 = 1 << 3;
 pub const FLAG_SPRINTING: u32 = 1 << 4;
 pub const FLAG_CROUCHING: u32 = 1 << 5;
+/// The player is dead (wasted). Older mods never set it and ignore it.
+pub const FLAG_DEAD: u32 = 1 << 6;
 pub const FLAG_SIMULATED: u32 = 1 << 31;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -196,6 +198,14 @@ pub enum Packet {
         snapshot_id: u64,
         offset: u32,
         data: Vec<u8>,
+    },
+    /// PvP: the sender hit the receiver's puppet. `frac` is the health lost as a share of the
+    /// puppet's max health (so different models compare), `fatal` = the puppet died.
+    /// Sent twice; the receiver drops repeats by `hit_id`. Older mods ignore the kind.
+    PvpHit {
+        hit_id: u32,
+        frac: f32,
+        fatal: bool,
     },
 }
 
@@ -409,6 +419,16 @@ impl Packet {
                 buf.extend_from_slice(&(n as u16).to_le_bytes());
                 buf.extend_from_slice(&data[..n]);
             }
+            Packet::PvpHit {
+                hit_id,
+                frac,
+                fatal,
+            } => {
+                buf.push(30);
+                buf.extend_from_slice(&hit_id.to_le_bytes());
+                buf.extend_from_slice(&frac.to_le_bytes());
+                buf.push(u8::from(*fatal));
+            }
         }
         buf
     }
@@ -562,6 +582,17 @@ impl Packet {
                     snapshot_id,
                     offset,
                     data: r.take(n)?.to_vec(),
+                })
+            }
+            30 => {
+                let hit_id = r.read_u32()?;
+                let frac = r.read_f32()?;
+                let fatal = r.read_u8()? != 0;
+                Ok(Packet::PvpHit {
+                    hit_id,
+                    // Never trust a remote number blindly: a NaN or huge share would kill.
+                    frac: if frac.is_finite() { frac.clamp(0.0, 1.0) } else { 0.0 },
+                    fatal,
                 })
             }
             other => Err(DecodeError::UnknownKind(other)),
@@ -787,5 +818,47 @@ mod tests {
         let len_at = 6 + 8 + 4;
         bytes[len_at..len_at + 2].copy_from_slice(&5000u16.to_le_bytes());
         assert!(Packet::decode(&bytes).is_err());
+    }
+
+    #[test]
+    fn pvp_hit_roundtrips_and_clamps_bad_shares() {
+        let hit = Packet::PvpHit {
+            hit_id: 77,
+            frac: 0.25,
+            fatal: false,
+        };
+        assert_eq!(Packet::decode(&hit.encode()).unwrap(), hit);
+
+        let fatal = Packet::PvpHit {
+            hit_id: 78,
+            frac: 1.0,
+            fatal: true,
+        };
+        assert_eq!(Packet::decode(&fatal.encode()).unwrap(), fatal);
+
+        for bad in [f32::NAN, f32::INFINITY, 7.5, -3.0] {
+            let bytes = Packet::PvpHit {
+                hit_id: 1,
+                frac: bad,
+                fatal: false,
+            }
+            .encode();
+            match Packet::decode(&bytes).unwrap() {
+                Packet::PvpHit { frac, .. } => assert!((0.0..=1.0).contains(&frac), "{}", frac),
+                other => panic!("wrong packet {:?}", other),
+            }
+        }
+    }
+
+    #[test]
+    fn dead_flag_rides_in_player_state_flags() {
+        let ps = PlayerState {
+            flags: FLAG_ON_FOOT | FLAG_DEAD,
+            ..Default::default()
+        };
+        match Packet::decode(&Packet::PlayerState(ps.clone()).encode()).unwrap() {
+            Packet::PlayerState(got) => assert_eq!(got.flags & FLAG_DEAD, FLAG_DEAD),
+            other => panic!("wrong packet {:?}", other),
+        }
     }
 }

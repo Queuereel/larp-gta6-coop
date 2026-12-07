@@ -1,5 +1,6 @@
 mod engine;
 mod game;
+mod input_block;
 mod logger;
 mod natives;
 mod overlay;
@@ -195,13 +196,13 @@ fn start_transport(cfg: &CoopConfig, log: &mut Logger) -> Option<ActiveTransport
                 }
                 None => {
                     log.error(&format!("Host '{}' resolved to no addresses", cfg.host));
-                    overlay::set_toast("Invalid host IP! Paste invite in F5 menu.");
+                    overlay::set_toast(format!("Invalid host IP! Paste invite in the {} menu.", overlay::menu_key_name()));
                     None
                 }
             },
             Err(e) => {
                 log.error(&format!("Failed to resolve '{}': {}", cfg.host, e));
-                overlay::set_toast("Set host IP via F5 -> Paste Invite!");
+                overlay::set_toast(format!("Set host IP via {} -> Paste Invite!", overlay::menu_key_name()));
                 None
             }
         }
@@ -333,10 +334,15 @@ fn run_worker() {
         "Config: role={:?}, player='{}', port={}, host='{}', upnp={}, auto_connect={}, hud_badge={}, protocol=v{}",
         cfg.role, cfg.player_name, cfg.listen_port, cfg.host, cfg.upnp, cfg.auto_connect, cfg.show_hud_badge, PROTOCOL_VERSION
     ));
-    log.info("Hotkeys: [F5] Co-op Menu | [F6] Send $1,000 | [F7] Personal Car | [F8] Log Snapshot | [F9] Network Debug Panel");
+    log.info(&hotkeys_line(&cfg));
 
-    // Launch native Win32 F5 overlay menu thread
+    // Launch native Win32 overlay menu thread
     overlay::start_overlay_thread();
+    apply_gameplay_cfg(&cfg);
+    overlay::set_toast(format!(
+        "Press {} anytime to open the Co-op Menu",
+        coop_proto::config::key_name(cfg.key_menu)
+    ));
     overlay::update_snapshot(|ui| {
         ui.local_player_name = cfg.player_name.clone();
         ui.show_hud_badge = cfg.show_hud_badge;
@@ -436,7 +442,11 @@ fn run_worker() {
             }
         }
 
-        // 2. Process F5 Menu commands
+        for note in input_block::take_notes() {
+            log.info(&note);
+        }
+
+        // 2. Process co-op menu commands
         for cmd in overlay::drain_commands() {
             match cmd {
                 MenuCommand::SetNetActive(enable) => {
@@ -616,6 +626,31 @@ fn run_worker() {
                     log_status_snapshot(&mut log, &cfg, &detector, &peer, &jitter, &transport);
                     overlay::set_toast("Status written to logs\\coop-mod.log");
                 }
+                MenuCommand::TogglePvp => {
+                    cfg.pvp = !cfg.pvp;
+                    let _ = write_ini_and_track(&ini_path, &cfg, &mut last_ini_mtime);
+                    apply_gameplay_cfg(&cfg);
+                    log.info(&format!("PvP {}", if cfg.pvp { "ON" } else { "OFF" }));
+                    overlay::set_toast(if cfg.pvp {
+                        "PvP ON - you can hurt each other (both need it on)"
+                    } else {
+                        "PvP OFF - you can't hurt each other"
+                    });
+                }
+                MenuCommand::TogglePartnerBody => {
+                    cfg.partner_story = !cfg.partner_story;
+                    let _ = write_ini_and_track(&ini_path, &cfg, &mut last_ini_mtime);
+                    apply_gameplay_cfg(&cfg);
+                    log.info(&format!(
+                        "Partner body -> {}",
+                        if cfg.partner_story { "story character" } else { "spawned ped" }
+                    ));
+                    overlay::set_toast(if cfg.partner_story {
+                        "Partner shown as the story character (rebuilding)"
+                    } else {
+                        "Partner shown as a spawned ped (rebuilding)"
+                    });
+                }
                 engine_cmd => {
                     if let Ok(mut sh) = SHARED.lock() {
                         sh.engine_cmds.push(engine_cmd);
@@ -626,11 +661,26 @@ fn run_worker() {
 
         // 3. Drain engine events & outbound cash transfers
         let mut outbound_txs: Vec<(u32, i64, String)> = Vec::new();
+        let mut outbound_hits: Vec<(u32, f32, bool)> = Vec::new();
         if let Ok(mut sh) = SHARED.lock() {
             for ev in sh.log_events.drain(..) {
                 log.info(&format!("[ENGINE] {}", ev));
             }
             outbound_txs.extend(sh.outbound_transfers.drain(..));
+            outbound_hits.extend(sh.outbound_hits.drain(..));
+        }
+        // PvP hits: each sent twice (UDP may drop one); the other side ignores repeats.
+        if let (Some(ref tr), Some(ref mut p)) = (&transport, &mut peer) {
+            if cfg.pvp {
+                for (hit_id, frac, fatal) in outbound_hits {
+                    let bytes = Packet::PvpHit { hit_id, frac, fatal }.encode();
+                    for _ in 0..2 {
+                        if tr.sock.send_to(&bytes, p.addr).is_ok() {
+                            p.tx_packets += 1;
+                        }
+                    }
+                }
+            }
         }
         if let (Some(ref tr), Some(ref mut p)) = (&transport, &mut peer) {
             for (transfer_id, amount, memo) in outbound_txs {
@@ -989,13 +1039,14 @@ fn run_worker() {
             }
         }
 
-        // 8. Quick hotkeys F6 / F7 / F8 (still work even with menu closed!)
-        if win32::is_key_pressed_edge(win32::VK_F6, &mut f6_down) {
+        // 8. Quick hotkeys (coop.ini cash_key / car_key / log_key; 0 = off). They default to
+        //    PageUp / PageDown / End because larp itself uses F5-F10.
+        if cfg.key_cash != 0 && win32::is_key_pressed_edge(cfg.key_cash as i32, &mut f6_down) {
             if let Ok(mut sh) = SHARED.lock() {
                 sh.engine_cmds.push(MenuCommand::SendCash(1000));
             }
         }
-        if win32::is_key_pressed_edge(win32::VK_F7, &mut f7_down) {
+        if cfg.key_car != 0 && win32::is_key_pressed_edge(cfg.key_car as i32, &mut f7_down) {
             if let Ok(mut sh) = SHARED.lock() {
                 let cmd = if sh.local_in_vehicle {
                     MenuCommand::SaveCurrentVehicle
@@ -1005,8 +1056,8 @@ fn run_worker() {
                 sh.engine_cmds.push(cmd);
             }
         }
-        if win32::is_key_pressed_edge(win32::VK_F8, &mut f8_down) {
-            log.info("--- [F8 STATUS SNAPSHOT] ---");
+        if cfg.key_log != 0 && win32::is_key_pressed_edge(cfg.key_log as i32, &mut f8_down) {
+            log.info("--- [HOTKEY STATUS SNAPSHOT] ---");
             log_status_snapshot(&mut log, &cfg, &detector, &peer, &jitter, &transport);
         }
 
@@ -1687,6 +1738,25 @@ fn handle_packet(
                 }
             }
         }
+        Packet::PvpHit {
+            hit_id,
+            frac,
+            fatal,
+        } => {
+            if let Some(ref mut p) = peer {
+                if p.addr == src {
+                    p.last_rx = Instant::now();
+                    p.rx_packets += 1;
+                    if cfg.pvp {
+                        if let Ok(mut sh) = SHARED.lock() {
+                            if sh.inbound_hits.len() < 64 {
+                                sh.inbound_hits.push((hit_id, frac, fatal));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // Save-sync requests are answered in the receive loop; a game never receives
         // SaveInfo/SaveChunk (only the joiner's launcher does).
         Packet::SaveRequest { .. }
@@ -1816,6 +1886,14 @@ fn reload_config_live(
     cfg.sync_host_save = new_cfg.sync_host_save;
     cfg.auto_connect = new_cfg.auto_connect;
     cfg.log_level = new_cfg.log_level;
+    cfg.pvp = new_cfg.pvp;
+    cfg.partner_story = new_cfg.partner_story;
+    cfg.key_menu = new_cfg.key_menu;
+    cfg.key_debug = new_cfg.key_debug;
+    cfg.key_cash = new_cfg.key_cash;
+    cfg.key_car = new_cfg.key_car;
+    cfg.key_log = new_cfg.key_log;
+    apply_gameplay_cfg(cfg);
 
     if name_changed {
         cfg.player_name = new_cfg.player_name.clone();
@@ -1865,6 +1943,34 @@ fn reload_config_live(
     } else {
         overlay::set_toast("Settings synced live from Launcher!");
     }
+}
+
+/// Pushes the PvP / partner-body / hotkey settings to the game thread and the overlay.
+fn apply_gameplay_cfg(cfg: &CoopConfig) {
+    overlay::set_hotkeys(cfg.key_menu, cfg.key_debug, cfg.key_cash, cfg.key_car, cfg.key_log);
+    if let Ok(mut sh) = SHARED.lock() {
+        sh.pvp_enabled = cfg.pvp;
+        sh.partner_story = cfg.partner_story;
+    }
+    let (pvp, story) = (cfg.pvp, cfg.partner_story);
+    overlay::update_snapshot(|ui| {
+        ui.pvp_enabled = pvp;
+        ui.partner_story = story;
+    });
+}
+
+fn hotkeys_line(cfg: &CoopConfig) -> String {
+    use coop_proto::config::key_name;
+    format!(
+        "Hotkeys: [{}] Co-op Menu | [{}] Send $1,000 | [{}] Personal Car | [{}] Log Snapshot | [{}] Network Debug Panel | PvP={} | partner_body={}",
+        key_name(cfg.key_menu),
+        key_name(cfg.key_cash),
+        key_name(cfg.key_car),
+        key_name(cfg.key_log),
+        key_name(cfg.key_debug),
+        if cfg.pvp { "on" } else { "off" },
+        if cfg.partner_story { "story" } else { "spawned" },
+    )
 }
 
 /// Fail-safe: drop Player 2's buffered movement so the next packets start a clean timeline.

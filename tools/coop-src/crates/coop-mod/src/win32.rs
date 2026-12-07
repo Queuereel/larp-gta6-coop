@@ -12,6 +12,7 @@ const GMEM_MOVEABLE: u32 = 0x0002;
 
 pub const VK_BACK: i32 = 0x08;
 pub const VK_RETURN: i32 = 0x0D;
+pub const VK_ESCAPE: i32 = 0x1B;
 pub const VK_LEFT: i32 = 0x25;
 pub const VK_UP: i32 = 0x26;
 pub const VK_RIGHT: i32 = 0x27;
@@ -22,11 +23,6 @@ pub const VK_NUMPAD4: i32 = 0x64;
 pub const VK_NUMPAD5: i32 = 0x65;
 pub const VK_NUMPAD6: i32 = 0x66;
 pub const VK_NUMPAD8: i32 = 0x68;
-pub const VK_F5: i32 = 0x74;
-pub const VK_F6: i32 = 0x75;
-pub const VK_F7: i32 = 0x76;
-pub const VK_F8: i32 = 0x77;
-pub const VK_F9: i32 = 0x78;
 
 #[repr(C)]
 struct ModuleEntry32W {

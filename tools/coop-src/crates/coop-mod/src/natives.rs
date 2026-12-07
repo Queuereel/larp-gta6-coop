@@ -121,6 +121,15 @@ pub mod id {
     pub const FREEZE_ENTITY_POSITION: u64 = 0x294E_68AB_8261_0485;
     pub const SET_ENTITY_COLLISION: u64 = 0xF6BA_C473_0990_7DF6;
     pub const SET_ENTITY_VISIBLE: u64 = 0x37B2_7ED0_E86B_4B03;
+    // Health (checked in the 1.0.2.1 image: each handler sits in the alphabetical slot of
+    // its name between known ENTITY natives, and takes the arguments used below:
+    // GET_* (entity) -> int, IS_ENTITY_DEAD (entity) -> bool,
+    // SET_ENTITY_HEALTH (entity, int, instigator entity, bool, bool)).
+    pub const GET_ENTITY_HEALTH: u64 = 0x158C_3F08_7DC9_7878;
+    pub const GET_ENTITY_MAX_HEALTH: u64 = 0x92E8_F3C3_EA28_A89F;
+    pub const SET_ENTITY_HEALTH: u64 = 0x7420_54EA_53D8_9812;
+    pub const IS_ENTITY_DEAD: u64 = 0x18AF_B445_82A4_E077;
+    pub const RESET_ENTITY_ALPHA: u64 = 0xB886_2654_8BB4_610B;
 
     // Streaming & Async Create
     pub const REQUEST_MODEL: u64 = 0x9DB9_03CF_05D7_01C5;
@@ -489,6 +498,48 @@ impl NativeTable {
 
     pub fn set_entity_visible(&self, e: Entity, visible: bool) {
         let _ = self.call(id::SET_ENTITY_VISIBLE, &[e.a, e.b, u64::from(visible)]);
+    }
+
+    pub fn reset_entity_alpha(&self, e: Entity) {
+        let _ = self.call(id::RESET_ENTITY_ALPHA, &[e.a, e.b]);
+    }
+
+    /// Current health, or `None` when the native isn't there or failed.
+    pub fn get_entity_health(&self, e: Entity) -> Option<i32> {
+        if !e.is_valid() {
+            return None;
+        }
+        self.call(id::GET_ENTITY_HEALTH, &[e.a, e.b])
+            .map(|r| r[0] as i32)
+    }
+
+    pub fn get_entity_max_health(&self, e: Entity) -> Option<i32> {
+        if !e.is_valid() {
+            return None;
+        }
+        self.call(id::GET_ENTITY_MAX_HEALTH, &[e.a, e.b])
+            .map(|r| r[0] as i32)
+            .filter(|&m| m > 0)
+    }
+
+    /// Sets health with no instigator (the trailing entity is NONE, the two flags off).
+    pub fn set_entity_health(&self, e: Entity, health: i32) {
+        if !e.is_valid() {
+            return;
+        }
+        let _ = self.call(
+            id::SET_ENTITY_HEALTH,
+            &[e.a, e.b, (health.max(0) as u32) as u64, 0, 0, 0, 0],
+        );
+    }
+
+    pub fn is_entity_dead(&self, e: Entity) -> bool {
+        if !e.is_valid() {
+            return false;
+        }
+        self.call(id::IS_ENTITY_DEAD, &[e.a, e.b])
+            .map(|r| (r[0] & 0xFF) != 0)
+            .unwrap_or(false)
     }
 
     pub fn set_entity_as_mission_entity(&self, e: Entity) {
