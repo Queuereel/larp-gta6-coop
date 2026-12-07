@@ -3,7 +3,8 @@ use coop_proto::hash::{
 };
 use coop_proto::jitter::JitterBuffer;
 use coop_proto::packet::{
-    Packet, PlayerState, ProfileSync, VehicleState, FLAG_IN_VEHICLE, FLAG_ON_FOOT, FLAG_SIMULATED,
+    Packet, PlayerState, ProfileSync, VehicleState, FLAG_IN_VEHICLE,
+    FLAG_ON_FOOT, FLAG_SIMULATED, SEAT_NONE, VEH_FLAG_ENGINE_ON,
 };
 use coop_proto::upnp;
 use coop_proto::{
@@ -567,6 +568,87 @@ fn cmd_bot(args: &[String]) -> i32 {
                         println!("[RENAME] Host '{}' is now '{}'", host_name, player_name);
                         host_name = player_name;
                     }
+                    Ok(Packet::WorldState(ws)) => {
+                        last_rx = now;
+                        rx_total += 1;
+                        println!(
+                            "[WORLD STATE] Time: {:02}:{:02}:{:02} Weather: 0x{:08X}->0x{:08X} ({:.0}%) Wanted: {} stars",
+                            ws.hour, ws.minute, ws.second, ws.weather_hash, ws.weather_next_hash, ws.weather_blend * 100.0, ws.wanted_stars
+                        );
+                    }
+                    Ok(Packet::VehicleClaimAck {
+                        client_temp_id,
+                        canonical_net_id,
+                        owner_is_joiner,
+                        lease_epoch,
+                    }) => {
+                        last_rx = now;
+                        rx_total += 1;
+                        println!(
+                            "[VEHICLE CLAIM ACK] temp=0x{:08X} -> net_id={} lease={} epoch={}",
+                            client_temp_id, canonical_net_id, owner_is_joiner, lease_epoch
+                        );
+                    }
+                    Ok(Packet::VehicleLeaseUpdate {
+                        net_id,
+                        request_driver,
+                        seat_index,
+                        owner_is_joiner,
+                        lease_epoch,
+                    }) => {
+                        last_rx = now;
+                        rx_total += 1;
+                        println!(
+                            "[VEHICLE LEASE UPDATE] net_id={} req_driver={} seat={} owner_joiner={} epoch={}",
+                            net_id, request_driver, seat_index, owner_is_joiner, lease_epoch
+                        );
+                    }
+                    Ok(Packet::VehicleRegistryBatch { seq, tick_ms, vehicles }) => {
+                        last_rx = now;
+                        rx_total += 1;
+                        println!(
+                            "[VEHICLE BATCH] seq={} tick={} count={}",
+                            seq, tick_ms, vehicles.len()
+                        );
+                        for v in &vehicles {
+                            println!(
+                                "  net_id={} model=0x{:016X} pos=({:.1},{:.1},{:.1}) occupied={} owner_joiner={} health={}",
+                                v.net_id, v.model_key, v.pos[0], v.pos[1], v.pos[2], v.occupied, v.owner_is_joiner, v.health
+                            );
+                        }
+                    }
+                    Ok(Packet::WorldPedsBatch { seq, tick_ms, peds }) => {
+                        last_rx = now;
+                        rx_total += 1;
+                        println!(
+                            "[PED BATCH] seq={} tick={} count={}",
+                            seq, tick_ms, peds.len()
+                        );
+                        for p in &peds {
+                            println!(
+                                "  net_id={} model=0x{:016X} pos=({:.1},{:.1},{:.1}) health={} weapon=0x{:08X} flags={:02X}",
+                                p.net_id, p.model_key, p.pos[0], p.pos[1], p.pos[2], p.health, p.weapon_hash, p.ped_flags
+                            );
+                        }
+                    }
+                    Ok(Packet::WorldEvent(ev)) => {
+                        last_rx = now;
+                        rx_total += 1;
+                        match ev {
+                            coop_proto::packet::WorldEvent::CrimeReport { wanted_stars, pos } => {
+                                println!(
+                                    "[WORLD EVENT] CrimeReport: {} stars at ({:.1},{:.1},{:.1})",
+                                    wanted_stars, pos[0], pos[1], pos[2]
+                                );
+                            }
+                            coop_proto::packet::WorldEvent::EntityDamage { is_vehicle, net_id, new_health, fatal } => {
+                                println!(
+                                    "[WORLD EVENT] EntityDamage: {} net_id={} health={} fatal={}",
+                                    if is_vehicle { "vehicle" } else { "ped" }, net_id, new_health, fatal
+                                );
+                            }
+                        }
+                    }
                     _ => {}
                 },
                 Err(e) if is_transient_udp_error(&e) => break,
@@ -753,19 +835,26 @@ fn synthesize_anchored_state(
                     weapon_hash: 0,
                     model_key: ped_key,
                     char_hash: 0,
+                    health: 200,
+                    max_health: 200,
                 };
                 let v = VehicleState {
                     seq,
                     tick_ms,
                     net_id: 2,
+                    owner_is_joiner: false,
+                    lease_epoch: 1,
                     model_key: car_key,
                     pos: car_home,
                     vel: [0.0, 0.0, 0.0],
+                    rot: [0.0, 0.0, anchor_heading],
                     heading: anchor_heading,
                     speed: 0.0,
                     steer: 0.0,
-                    seat_index: -1,
+                    seat_index: SEAT_NONE,
                     occupied: false,
+                    veh_flags: VEH_FLAG_ENGINE_ON,
+                    health: 1000,
                 };
                 (p, Some(v), "walking on foot (car parked nearby)")
             } else if cycle < 18.0 {
@@ -791,19 +880,26 @@ fn synthesize_anchored_state(
                     weapon_hash: 0,
                     model_key: ped_key,
                     char_hash: 0,
+                    health: 200,
+                    max_health: 200,
                 };
                 let v = VehicleState {
                     seq,
                     tick_ms,
                     net_id: 2,
+                    owner_is_joiner: false,
+                    lease_epoch: 1,
                     model_key: car_key,
                     pos: car_home,
                     vel: [0.0, 0.0, 0.0],
+                    rot: [0.0, 0.0, anchor_heading],
                     heading: anchor_heading,
                     speed: 0.0,
                     steer: 0.0,
-                    seat_index: -1,
+                    seat_index: SEAT_NONE,
                     occupied: false,
+                    veh_flags: VEH_FLAG_ENGINE_ON,
+                    health: 1000,
                 };
                 (p, Some(v), "walking over to personal car")
             } else if cycle < 32.0 {
@@ -840,19 +936,26 @@ fn synthesize_anchored_state(
                     weapon_hash: 0,
                     model_key: ped_key,
                     char_hash: 0,
+                    health: 200,
+                    max_health: 200,
                 };
                 let v = VehicleState {
                     seq,
                     tick_ms,
                     net_id: 2,
+                    owner_is_joiner: true,
+                    lease_epoch: 1,
                     model_key: car_key,
                     pos,
                     vel,
+                    rot: [0.0, 0.0, heading],
                     heading,
                     speed,
                     steer: 0.30,
                     seat_index: -1,
                     occupied: true,
+                    veh_flags: VEH_FLAG_ENGINE_ON,
+                    health: 1000,
                 };
                 (p, Some(v), "driving personal car loop")
             } else {
@@ -879,19 +982,26 @@ fn synthesize_anchored_state(
                     weapon_hash: 0,
                     model_key: ped_key,
                     char_hash: 0,
+                    health: 200,
+                    max_health: 200,
                 };
                 let v = VehicleState {
                     seq,
                     tick_ms,
                     net_id: 2,
+                    owner_is_joiner: false,
+                    lease_epoch: 1,
                     model_key: car_key,
                     pos: car_home,
                     vel: [0.0, 0.0, 0.0],
+                    rot: [0.0, 0.0, anchor_heading],
                     heading: anchor_heading,
                     speed: 0.0,
                     steer: 0.0,
-                    seat_index: -1,
+                    seat_index: SEAT_NONE,
                     occupied: false,
+                    veh_flags: VEH_FLAG_ENGINE_ON,
+                    health: 1000,
                 };
                 (p, Some(v), "parked & walking back to you")
             }
@@ -933,19 +1043,26 @@ fn synthesize_anchored_state(
                 weapon_hash: 0,
                 model_key: ped_key,
                 char_hash: 0,
+                health: 200,
+                max_health: 200,
             };
             let v = VehicleState {
                 seq,
                 tick_ms,
                 net_id: 2,
+                owner_is_joiner: false,
+                lease_epoch: 1,
                 model_key: car_key,
                 pos: car_home,
                 vel: [0.0, 0.0, 0.0],
+                rot: [0.0, 0.0, anchor_heading],
                 heading: anchor_heading,
                 speed: 0.0,
                 steer: 0.0,
-                seat_index: -1,
+                seat_index: SEAT_NONE,
                 occupied: false,
+                veh_flags: VEH_FLAG_ENGINE_ON,
+                health: 1000,
             };
             (p, Some(v), "following behind you (car parked)")
         }
@@ -966,19 +1083,26 @@ fn synthesize_anchored_state(
                 weapon_hash: 0,
                 model_key: ped_key,
                 char_hash: 0,
+                health: 200,
+                max_health: 200,
             };
             let v = VehicleState {
                 seq,
                 tick_ms,
                 net_id: 2,
+                owner_is_joiner: false,
+                lease_epoch: 1,
                 model_key: car_key,
                 pos: car_home,
                 vel: [0.0, 0.0, 0.0],
+                rot: [0.0, 0.0, anchor_heading],
                 heading: anchor_heading,
                 speed: 0.0,
                 steer: 0.0,
-                seat_index: -1,
+                seat_index: SEAT_NONE,
                 occupied: false,
+                veh_flags: VEH_FLAG_ENGINE_ON,
+                health: 1000,
             };
             (p, Some(v), "orbiting on foot (car parked)")
         }
@@ -1003,19 +1127,26 @@ fn synthesize_anchored_state(
                 weapon_hash: 0,
                 model_key: ped_key,
                 char_hash: 0,
+                health: 200,
+                max_health: 200,
             };
             let v = VehicleState {
                 seq,
                 tick_ms,
                 net_id: 2,
+                owner_is_joiner: false,
+                lease_epoch: 1,
                 model_key: car_key,
                 pos: car_home,
                 vel: [0.0, 0.0, 0.0],
+                rot: [0.0, 0.0, anchor_heading],
                 heading: anchor_heading,
                 speed: 0.0,
                 steer: 0.0,
-                seat_index: -1,
+                seat_index: SEAT_NONE,
                 occupied: false,
+                veh_flags: VEH_FLAG_ENGINE_ON,
+                health: 1000,
             };
             (p, Some(v), "walking sidewalk (car parked)")
         }
@@ -1042,19 +1173,26 @@ fn synthesize_anchored_state(
                 weapon_hash: 0,
                 model_key: ped_key,
                 char_hash: 0,
+                health: 200,
+                max_health: 200,
             };
             let v = VehicleState {
                 seq,
                 tick_ms,
                 net_id: 2,
+                owner_is_joiner: true,
+                lease_epoch: 1,
                 model_key: car_key,
                 pos,
                 vel,
+                rot: [0.0, 0.0, heading],
                 heading,
                 speed,
                 steer: 0.35,
                 seat_index: -1,
                 occupied: true,
+                veh_flags: VEH_FLAG_ENGINE_ON,
+                health: 1000,
             };
             (p, Some(v), "driving personal car")
         }
@@ -1132,6 +1270,29 @@ fn cmd_serve_echo(args: &[String]) -> i32 {
                         if peer.as_ref().map(|p| p.0 == src).unwrap_or(false) {
                             peer = None;
                         }
+                    }
+                    Ok(Packet::VehicleClaimRequest { client_temp_id, model_key, pos, .. }) => {
+                        println!("[ECHO] VehicleClaimRequest: temp_id=0x{:08X} model=0x{:016X} pos=({:.1},{:.1},{:.1})",
+                            client_temp_id, model_key, pos[0], pos[1], pos[2]);
+                        // Send a claim ack
+                        let ack = Packet::VehicleClaimAck {
+                            client_temp_id,
+                            canonical_net_id: 10,
+                            owner_is_joiner: true,
+                            lease_epoch: 1,
+                        };
+                        let _ = sock.send_to(&ack.encode(), src);
+                    }
+                    Ok(Packet::VehicleLeaseUpdate { net_id, request_driver, seat_index, owner_is_joiner, lease_epoch }) => {
+                        println!("[ECHO] VehicleLeaseUpdate: net_id={} req_driver={} seat={} owner_joiner={} epoch={}",
+                            net_id, request_driver, seat_index, owner_is_joiner, lease_epoch);
+                    }
+                    Ok(Packet::WorldState(ws)) => {
+                        println!("[ECHO] WorldState: time={:02}:{:02}:{:02} weather=0x{:08X} wanted={}",
+                            ws.hour, ws.minute, ws.second, ws.weather_hash, ws.wanted_stars);
+                    }
+                    Ok(Packet::WorldEvent(ev)) => {
+                        println!("[ECHO] WorldEvent: {:?}", ev);
                     }
                     _ => {}
                 },

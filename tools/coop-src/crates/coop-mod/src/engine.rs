@@ -3,6 +3,7 @@ use crate::overlay::{self, MenuCommand, WardrobeMenuItem};
 use crate::profile::{self, LocalCoopProfile};
 use crate::spawner::{AsyncSpawnJob, SpawnContext, SpawnKind, SpawnOutcome};
 use crate::wardrobe::{self, WardrobeEntry};
+use crate::world_sync::{InboundWorldQueue, WorldSyncRuntime};
 use coop_proto::config::Role;
 use coop_proto::hash::{
     char_display_name, joaat, model_key, CHAR_JASON, CHAR_LUCIA, DEFAULT_P2_PED_MODEL,
@@ -10,8 +11,9 @@ use coop_proto::hash::{
 };
 use coop_proto::jitter::lerp_angle_rad;
 use coop_proto::packet::{
-    OutfitSync, PeerSaveRestore, PlayerState, ProfileSync, VehicleState, FLAG_IN_VEHICLE,
-    FLAG_ON_FOOT, FLAG_SPRINTING,
+    OutfitSync, Packet, PeerSaveRestore, PlayerState, ProfileSync, VehicleState,
+    FLAG_IN_VEHICLE, FLAG_ON_FOOT, FLAG_SPRINTING, SEAT_NONE,
+    VEH_FLAG_ENGINE_ON, VEH_FLAG_PERSONAL,
 };
 use coop_proto::sync::{self as rules, Debounce, VEH_ID_FIRST, VEH_ID_RECEIVER_OWNED};
 use std::f32::consts::{PI, TAU};
@@ -73,6 +75,11 @@ pub struct SharedBridge {
     /// Joiner: the host's saved data was applied this game session (or there was none), so
     /// our live cash/character are really ours and safe to report and back up.
     pub restore_settled: bool,
+    /// World sync stats (from WorldSyncRuntime)
+    pub world_sync_vehicles: u16,
+    pub world_sync_peds: u16,
+    pub world_sync_wanted: u8,
+    pub world_sync_weather: u32,
     pub log_events: Vec<String>,
     pub outbound_transfers: Vec<(u32, i64, String)>,
 
@@ -92,6 +99,8 @@ pub struct SharedBridge {
     /// Bumped on every WorldState from the host, so each one is applied exactly once.
     pub host_clock_seq: u32,
     pub inbound_transfers: Vec<(u32, i64, String)>,
+    pub inbound_world: InboundWorldQueue,
+    pub outbound_world: Vec<Packet>,
     pub engine_cmds: Vec<MenuCommand>,
 }
 
@@ -131,6 +140,10 @@ impl SharedBridge {
             p2_rebuilds: 0,
             p2_moves: 0,
             restore_settled: false,
+            world_sync_vehicles: 0,
+            world_sync_peds: 0,
+            world_sync_wanted: 0,
+            world_sync_weather: 0,
             log_events: Vec::new(),
             outbound_transfers: Vec::new(),
 
@@ -147,6 +160,8 @@ impl SharedBridge {
             host_clock: None,
             host_clock_seq: 0,
             inbound_transfers: Vec::new(),
+            inbound_world: InboundWorldQueue::new(),
+            outbound_world: Vec::new(),
             engine_cmds: Vec::new(),
         }
     }
@@ -324,6 +339,8 @@ struct EngineRuntime {
     p2_veh_blip: i32,
     p2_veh_spawner: AsyncSpawnJob,
     p2_veh_spawn_cooldown: u32,
+    /// World sync runtime (vehicles, wanted, weather, clock, ambient traffic/peds)
+    world_sync: WorldSyncRuntime,
 }
 
 pub fn install_engine_hook(
@@ -445,6 +462,7 @@ pub fn install_engine_hook(
             p2_veh_blip: 0,
             p2_veh_spawner: AsyncSpawnJob::new(),
             p2_veh_spawn_cooldown: 0,
+            world_sync: WorldSyncRuntime::new(),
         };
 
         if let Ok(mut guard) = ENGINE.lock() {
@@ -577,6 +595,7 @@ impl EngineRuntime {
             host_clock,
             host_clock_seq,
             inbound_transfers,
+            inbound_world,
             cmds,
         ) = match SHARED.try_lock() {
             Ok(mut sh) => {
@@ -584,12 +603,13 @@ impl EngineRuntime {
                     self.elected_logged = true;
                     sh.elected_thread = self.chosen_thread;
                     sh.push_event(format!(
-                        "ELECTED PRIMARY SCRIPT THREAD id={} — live in-world co-op v3 ACTIVE! Press F5 for Menu.",
+                        "ELECTED PRIMARY SCRIPT THREAD id={} — live in-world co-op v4 ACTIVE! Press F5 for Menu.",
                         self.chosen_thread
                     ));
                     overlay::set_toast("Co-op Ready! Press F5 to open Co-op Menu");
                 }
                 let txs = std::mem::take(&mut sh.inbound_transfers);
+                let inbound_world = std::mem::take(&mut sh.inbound_world);
                 let cmds = std::mem::take(&mut sh.engine_cmds);
                 let restore = sh
                     .pending_peer_restore
@@ -607,6 +627,7 @@ impl EngineRuntime {
                     sh.host_clock,
                     sh.host_clock_seq,
                     txs,
+                    inbound_world,
                     cmds,
                 )
             }
@@ -638,6 +659,7 @@ impl EngineRuntime {
 
         let mut events: Vec<String> = Vec::new();
         let mut outbound_transfers: Vec<(u32, i64, String)> = Vec::new();
+        let mut outbound_world_packets: Vec<Packet> = Vec::new();
         let mut outfit_dirty = false;
 
         // 1. Read local Player 1
@@ -731,18 +753,25 @@ impl EngineRuntime {
                             }
                         }
                         let net_id = self.vehicle_net_id_for(veh);
+                        let rot = self.natives.get_entity_rotation(veh).map(|r| r.to_arr()).unwrap_or([0.0, 0.0, vhead]);
+                        let vhp = self.natives.get_entity_health(veh).clamp(0, u16::MAX as i32) as u16;
                         local_veh_state = Some(VehicleState {
                             seq: self.frames_run as u32,
                             tick_ms: 0,
                             net_id,
+                            owner_is_joiner: false,
+                            lease_epoch: 1,
                             model_key: vmodel,
                             pos: vpos,
                             vel: local_vel,
+                            rot,
                             heading: vhead,
                             speed: vspeed,
                             steer: steer_est,
                             seat_index: seat,
                             occupied: true,
+                            veh_flags: VEH_FLAG_ENGINE_ON,
+                            health: vhp,
                         });
                     }
                 } else {
@@ -752,18 +781,26 @@ impl EngineRuntime {
                     {
                         if let Some(vpos) = self.natives.get_entity_coords(self.my_personal_veh) {
                             let net_id = self.my_vehicle_id(self.my_personal_veh);
+                            let heading = self.natives.get_entity_heading(self.my_personal_veh);
+                            let rot = self.natives.get_entity_rotation(self.my_personal_veh).map(|r| r.to_arr()).unwrap_or([0.0, 0.0, heading]);
+                            let vhp = self.natives.get_entity_health(self.my_personal_veh).clamp(0, u16::MAX as i32) as u16;
                             local_veh_state = Some(VehicleState {
                                 seq: self.frames_run as u32,
                                 tick_ms: 0,
                                 net_id,
+                                owner_is_joiner: false,
+                                lease_epoch: 1,
                                 model_key: self.natives.get_entity_model(self.my_personal_veh),
                                 pos: vpos.to_arr(),
                                 vel: [0.0, 0.0, 0.0],
-                                heading: self.natives.get_entity_heading(self.my_personal_veh),
+                                rot,
+                                heading,
                                 speed: self.natives.get_entity_speed(self.my_personal_veh),
                                 steer: 0.0,
-                                seat_index: -1,
+                                seat_index: SEAT_NONE,
                                 occupied: false,
+                                veh_flags: VEH_FLAG_ENGINE_ON | VEH_FLAG_PERSONAL,
+                                health: vhp,
                             });
                         }
                     }
@@ -1011,6 +1048,29 @@ impl EngineRuntime {
             }
         }
 
+        // 7c. World Sync: vehicles, wanted, weather, clock, ambient traffic/peds
+        let (_active_local_veh_state, _world_snapshot) = self.world_sync.tick(
+            self.role,
+            peer_connected,
+            self.frames_run,
+            capture_ms,
+            1.0 / 60.0, // dt approximation
+            me,
+            local_pos,
+            local_vel,
+            local_clock,
+            self.p2_ped,
+            remote_player.as_ref().map(|rp| rp.pos),
+            self.saved_story_ped,
+            self.borrowed_npc_ped,
+            self.my_personal_veh,
+            &self.natives,
+            &mut self.spawn_ctx,
+            inbound_world,
+            &mut outbound_world_packets,
+            &mut events,
+        );
+
         // 8. Spawn & Sync Visible Player 2 Ped, Clothes, and Personal Vehicle
         if !peer_connected {
             self.despawn_player2(&mut events);
@@ -1075,11 +1135,20 @@ impl EngineRuntime {
             if self.restore_settled {
                 sh.restore_settled = true;
             }
+            // Update world sync stats for debug panel
+            let ws_stats = self.world_sync.stats();
+            sh.world_sync_vehicles = ws_stats.synced_vehicles;
+            sh.world_sync_peds = ws_stats.synced_peds;
+            sh.world_sync_wanted = ws_stats.wanted_stars;
+            sh.world_sync_weather = ws_stats.weather_hash;
             for ev in events {
                 sh.push_event(ev);
             }
             for tx in outbound_transfers {
                 sh.outbound_transfers.push(tx);
+            }
+            for pkt in outbound_world_packets.drain(..) {
+                sh.outbound_world.push(pkt);
             }
         }
     }
@@ -2670,11 +2739,15 @@ pub fn build_local_player_packet(seq: u32, tick_ms: u32, sh: &SharedBridge) -> P
             weapon_hash: sh.local_weapon_hash,
             model_key: sh.local_model_key,
             char_hash: sh.local_char_hash,
+            health: 200,
+            max_health: 200,
         }
     } else {
         PlayerState {
             seq,
             tick_ms,
+            health: 200,
+            max_health: 200,
             ..PlayerState::default()
         }
     }

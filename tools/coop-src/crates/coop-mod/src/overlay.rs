@@ -253,6 +253,11 @@ pub struct NetDebug {
     pub p2_moves_per_sec: f32,
     /// Times Player 2's puppet was deleted and rebuilt this session (should stay low).
     pub p2_rebuilds: u64,
+    /// World sync stats from WorldSyncRuntime
+    pub wanted_stars: u8,
+    pub synced_vehicles: u16,
+    pub synced_peds: u16,
+    pub weather_hash: u32,
     pub ping_history: std::collections::VecDeque<f32>,
 }
 
@@ -1197,7 +1202,7 @@ unsafe fn paint_debug_panel(hdc: *mut c_void, y_off: i32) {
     // Two columns of label/value pairs.
     let dash = "---".to_string();
     let rtt = snap.rtt_ms.unwrap_or(0.0);
-    let cells: [(&str, String, u32); 10] = [
+    let cells: [(&str, String, u32); 14] = [
         (
             "Ping",
             if live { fmt_opt_ms(snap.rtt_ms) } else { dash.clone() },
@@ -1278,6 +1283,39 @@ unsafe fn paint_debug_panel(hdc: *mut c_void, y_off: i32) {
             } else {
                 rgb(240, 190, 90)
             },
+        ),
+        // World sync stats
+        (
+            "Wanted",
+            if live { n.wanted_stars.to_string() } else { dash.clone() },
+            if !live {
+                rgb(120, 130, 150)
+            } else if n.wanted_stars == 0 {
+                rgb(120, 220, 140)
+            } else if n.wanted_stars <= 2 {
+                rgb(255, 200, 80)
+            } else {
+                rgb(235, 95, 95)
+            },
+        ),
+        (
+            "Vehicles",
+            if live { n.synced_vehicles.to_string() } else { dash.clone() },
+            rgb(236, 240, 248),
+        ),
+        (
+            "Peds",
+            if live { n.synced_peds.to_string() } else { dash.clone() },
+            rgb(236, 240, 248),
+        ),
+        (
+            "Weather",
+            if live && n.weather_hash != 0 {
+                format!("0x{:08X}", n.weather_hash)
+            } else {
+                dash.clone()
+            },
+            rgb(236, 240, 248),
         ),
     ];
     let col_w = (w - 20) / 2;
@@ -2132,6 +2170,10 @@ mod preview {
             game_fps: 58.0,
             p2_moves_per_sec: 57.0,
             p2_rebuilds: 1,
+            wanted_stars: 2,
+            synced_vehicles: 7,
+            synced_peds: 12,
+            weather_hash: 0x36A83D84,
             ping_history: Default::default(),
         };
         for i in 0..60 {

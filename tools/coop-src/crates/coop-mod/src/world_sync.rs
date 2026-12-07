@@ -131,6 +131,21 @@ pub struct InboundWorldQueue {
     pub world_events: Vec<WorldEvent>,
 }
 
+impl InboundWorldQueue {
+    pub const fn new() -> Self {
+        Self {
+            claim_requests: Vec::new(),
+            claim_acks: Vec::new(),
+            lease_updates: Vec::new(),
+            vehicle_states: Vec::new(),
+            vehicle_batches: Vec::new(),
+            ped_batches: Vec::new(),
+            world_states: Vec::new(),
+            world_events: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WorldSyncStats {
     pub synced_vehicles: u16,

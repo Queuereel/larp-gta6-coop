@@ -8,6 +8,7 @@ mod remote;
 mod spawner;
 mod wardrobe;
 mod win32;
+mod world_sync;
 
 use coop_proto::config::{sanitize_player_name, CoopConfig, LogLevel, Role};
 use coop_proto::hash::char_display_name;
@@ -372,7 +373,7 @@ fn run_worker() {
         .unwrap_or(started);
     let mut last_status_log = started;
     let mut last_ui_sync = started;
-    let mut last_world_sync = started;
+    let mut _last_world_sync = started;
     let mut last_joiner_backup = started;
     // Joiner's own copy of what the host saves for it: data-<slot>\host-backups\<host>.ini
     let joiner_backup = HostPeerStore::in_dir(data_dir.join("host-backups"));
@@ -761,7 +762,7 @@ fn run_worker() {
             let (
                 fresh_frames,
                 idle_p_pkt,
-                local_clock,
+                _local_clock,
                 local_profile,
                 outfit_to_send,
                 restore_settled,
@@ -890,24 +891,16 @@ fn run_worker() {
                         p.tx_packets += 1;
                     }
                 }
-                // Host is the authority for the world clock: once a second, so the joiner's
-                // correction is never more than a second behind.
-                if cfg.role == Role::Host
-                    && game_live
-                    && now.duration_since(last_world_sync) >= Duration::from_secs(1)
-                {
-                    last_world_sync = now;
-                    let ws = WorldState {
-                        hour: local_clock.0,
-                        minute: local_clock.1,
-                        second: local_clock.2,
-                        // No verified weather native for this game build yet (0 = not sent).
-                        weather_hash: 0,
-                    };
-                    if tr.sock.send_to(&Packet::WorldState(ws).encode(), p.addr).is_ok() {
-                        p.tx_packets += 1;
+                // Send outbound world packets (VehicleClaimAck, VehicleLeaseUpdate, WorldState, etc.)
+                if let Ok(mut sh) = SHARED.lock() {
+                    for pkt in sh.outbound_world.drain(..) {
+                        if tr.sock.send_to(&pkt.encode(), p.addr).is_ok() {
+                            p.tx_packets += 1;
+                        }
                     }
                 }
+                // Host world sync (clock, weather, wanted) is now handled by engine thread via world_sync
+                // and sent through outbound_world queue above.
 
                 // Auto-flush Host-authoritative P2 save every 3 seconds when modified
                 if cfg.role == Role::Host
@@ -1026,6 +1019,11 @@ fn run_worker() {
                     .as_ref()
                     .map(|p| now.duration_since(p.last_rx).as_millis() as u64);
                 net_dbg.p2_rebuilds = sh.p2_rebuilds;
+                // World sync stats
+                net_dbg.wanted_stars = sh.world_sync_wanted;
+                net_dbg.synced_vehicles = sh.world_sync_vehicles;
+                net_dbg.synced_peds = sh.world_sync_peds;
+                net_dbg.weather_hash = sh.world_sync_weather;
                 net_dbg.p2_distance_m = match (&sh.remote_player, sh.has_live_player) {
                     (Some(rp), true) => {
                         let d = [
@@ -1531,6 +1529,8 @@ fn handle_packet(
                         if let Ok(mut sh) = SHARED.lock() {
                             sh.host_clock = Some((w.hour, w.minute, w.second));
                             sh.host_clock_seq = sh.host_clock_seq.wrapping_add(1);
+                            // Also push full WorldState to inbound_world for weather/wanted sync
+                            sh.inbound_world.world_states.push(w);
                         }
                     }
                 }
@@ -1683,6 +1683,74 @@ fn handle_packet(
                         }
                         log.info(&format!("Peer '{}' renamed to '{}'", old, clean));
                         overlay::set_toast(format!("{} is now {}", old, clean));
+                    }
+                }
+            }
+        }
+        // New v4 world sync packets (routed to engine thread via SharedBridge)
+        Packet::VehicleClaimRequest { .. }
+        | Packet::VehicleClaimAck { .. }
+        | Packet::VehicleLeaseUpdate { .. }
+        | Packet::VehicleRegistryBatch { .. }
+        | Packet::WorldPedsBatch { .. }
+        | Packet::WorldEvent { .. } => {
+            if let Some(ref mut p) = peer {
+                if p.addr == src {
+                    p.last_rx = Instant::now();
+                    p.rx_packets += 1;
+                    if let Ok(mut sh) = SHARED.lock() {
+                        // Decode and route to appropriate inbound queue
+                        // We need to re-decode since pkt was moved - but we can match on it
+                        match pkt {
+                            Packet::VehicleClaimRequest {
+                                client_temp_id,
+                                model_key,
+                                pos,
+                                rot,
+                                heading,
+                                seat_index,
+                                is_personal,
+                            } => {
+                                sh.inbound_world.claim_requests.push((
+                                    client_temp_id, model_key, pos, rot, heading, seat_index, is_personal
+                                ));
+                            }
+                            Packet::VehicleClaimAck {
+                                client_temp_id,
+                                canonical_net_id,
+                                owner_is_joiner,
+                                lease_epoch,
+                            } => {
+                                sh.inbound_world.claim_acks.push((
+                                    client_temp_id, canonical_net_id, owner_is_joiner, lease_epoch
+                                ));
+                            }
+                            Packet::VehicleLeaseUpdate {
+                                net_id,
+                                request_driver,
+                                seat_index,
+                                owner_is_joiner,
+                                lease_epoch,
+                            } => {
+                                sh.inbound_world.lease_updates.push((
+                                    net_id, request_driver, seat_index, owner_is_joiner, lease_epoch
+                                ));
+                            }
+                            Packet::VehicleRegistryBatch { seq, tick_ms, vehicles } => {
+                                sh.inbound_world.vehicle_batches.push((
+                                    seq as u64, tick_ms, vehicles
+                                ));
+                            }
+                            Packet::WorldPedsBatch { seq, tick_ms, peds } => {
+                                sh.inbound_world.ped_batches.push((
+                                    seq as u64, tick_ms, peds
+                                ));
+                            }
+                            Packet::WorldEvent(ev) => {
+                                sh.inbound_world.world_events.push(ev);
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
