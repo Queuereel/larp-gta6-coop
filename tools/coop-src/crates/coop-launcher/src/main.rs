@@ -265,11 +265,10 @@ struct LauncherApp {
     install_progress: Option<InstallProgress>,
 
     // GTA 6 theme images
+    gta6_icon: Option<egui::TextureHandle>,
     gta6_banner: Option<egui::TextureHandle>,
-    gta6_logo: Option<egui::TextureHandle>,
-    gta6_art: Option<egui::TextureHandle>,
+    gta6_hero: Option<egui::TextureHandle>,
     images_loaded: bool,
-    image_download_attempted: bool,
 }
 
 fn main() -> Result<()> {
@@ -278,11 +277,34 @@ fn main() -> Result<()> {
 
     bootstrap_workspace(&root_dir)?;
 
+    // Load app icon from assets
+    let icon_path = root_dir.join("crates").join("coop-launcher").join("assets").join("gta6_icon.png");
+    let window_icon = if icon_path.exists() {
+        if let Ok(img) = image::open(&icon_path) {
+            let rgba = img.to_rgba8();
+            let (width, height) = rgba.dimensions();
+            Some(eframe::egui::IconData {
+                width,
+                height,
+                rgba: rgba.into_raw(),
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let native_options = NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([960.0, 720.0])
             .with_min_inner_size([880.0, 640.0])
-            .with_title("GTA VI Co-op Launcher v4.2"),
+            .with_title("GTA VI Co-op Launcher v4.2")
+            .with_icon(window_icon.unwrap_or(eframe::egui::IconData {
+                width: 1,
+                height: 1,
+                rgba: vec![0, 0, 0, 0],
+            })),
         centered: true,
         ..Default::default()
     };
@@ -308,86 +330,49 @@ fn bootstrap_workspace(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Download GTA 6 themed images from the internet and cache them locally
-fn download_gta6_images(ctx: &egui::Context, app: &mut LauncherApp) {
-    if app.image_download_attempted || app.images_loaded {
+/// Load GTA 6 themed images from local assets directory
+fn load_gta6_images(ctx: &egui::Context, app: &mut LauncherApp) {
+    if app.images_loaded {
         return;
     }
-    app.image_download_attempted = true;
 
-    // Create images cache directory
-    let cache_dir = dirs::cache_dir()
-        .unwrap_or_else(|| std::env::temp_dir())
-        .join("gta6-coop-launcher")
-        .join("images");
-    let _ = fs::create_dir_all(&cache_dir);
+    let assets_dir = app.root_dir.join("crates").join("coop-launcher").join("assets");
 
-    // URLs for GTA 6 themed images (using placeholder services and known fan art sources)
-    // These are example URLs - in production you'd use actual GTA 6 artwork from official/fan sources
-    let image_urls = [
-        ("gta6_banner", "https://images.unsplash.com/photo-1542751371-adc38448a05e?w=1200&h=200&fit=crop&crop=entropy"),
-        ("gta6_logo", "https://images.unsplash.com/photo-1511512578047-dfb367046420?w=200&h=200&fit=crop&crop=entropy"),
-        ("gta6_art", "https://images.unsplash.com/photo-1550745165-9bc0b252726f?w=400&h=300&fit=crop&crop=entropy"),
+    let image_specs = [
+        ("gta6_icon", "gta6_icon.png"),
+        ("gta6_banner", "gta6_banner.png"),
+        ("gta6_hero", "gta6_hero.png"),
     ];
 
-    let client = reqwest::blocking::Client::new();
-
-    for (name, url) in image_urls {
-        let cache_file = cache_dir.join(format!("{}.png", name));
-        
-        // Try to load from cache first
-        if cache_file.exists() {
-            if let Ok(bytes) = fs::read(&cache_file) {
-                if let Ok(image) = image::load_from_memory(&bytes) {
-                    let rgba = image.to_rgba8();
-                    let size = [rgba.width() as usize, rgba.height() as usize];
-                    let texture = ctx.load_texture(
-                        name,
-                        egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()),
-                        egui::TextureOptions::default(),
-                    );
-                    match name {
-                        "gta6_banner" => app.gta6_banner = Some(texture),
-                        "gta6_logo" => app.gta6_logo = Some(texture),
-                        "gta6_art" => app.gta6_art = Some(texture),
-                        _ => {}
-                    }
-                    app.log_info(&format!("Loaded cached GTA 6 image: {}", name));
-                    continue;
-                }
-            }
-        }
-
-        // Download from internet
-        app.log_info(&format!("Downloading GTA 6 image: {}", name));
-        match client.get(url).send() {
-            Ok(response) => {
-                if let Ok(bytes) = response.bytes() {
-                    // Save to cache
-                    let _ = fs::write(&cache_file, &bytes);
-                    
-                    // Load as texture
-                    if let Ok(image) = image::load_from_memory(&bytes) {
-                        let rgba = image.to_rgba8();
-                        let size = [rgba.width() as usize, rgba.height() as usize];
-                        let texture = ctx.load_texture(
-                            name,
-                            egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()),
-                            egui::TextureOptions::default(),
-                        );
-                        match name {
-                            "gta6_banner" => app.gta6_banner = Some(texture),
-                            "gta6_logo" => app.gta6_logo = Some(texture),
-                            "gta6_art" => app.gta6_art = Some(texture),
-                            _ => {}
+    for (name, filename) in image_specs {
+        let path = assets_dir.join(filename);
+        if path.exists() {
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    match image::load_from_memory(&bytes) {
+                        Ok(img) => {
+                            let rgba = img.to_rgba8();
+                            let size = [rgba.width() as usize, rgba.height() as usize];
+                            let texture = ctx.load_texture(
+                                name,
+                                egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()),
+                                egui::TextureOptions::default(),
+                            );
+                            match name {
+                                "gta6_icon" => app.gta6_icon = Some(texture),
+                                "gta6_banner" => app.gta6_banner = Some(texture),
+                                "gta6_hero" => app.gta6_hero = Some(texture),
+                                _ => {}
+                            }
+                            app.log_info(&format!("Loaded GTA 6 image: {}", filename));
                         }
-                        app.log_success(&format!("Downloaded and loaded GTA 6 image: {}", name));
+                        Err(e) => app.log_warn(&format!("Failed to decode {}: {}", filename, e)),
                     }
                 }
+                Err(e) => app.log_warn(&format!("Failed to read {}: {}", filename, e)),
             }
-            Err(e) => {
-                app.log_warn(&format!("Failed to download {}: {}", name, e));
-            }
+        } else {
+            app.log_warn(&format!("Asset not found: {}", path.display()));
         }
     }
 
@@ -446,11 +431,10 @@ impl LauncherApp {
 
             install_progress: None,
 
+            gta6_icon: None,
             gta6_banner: None,
-            gta6_logo: None,
-            gta6_art: None,
+            gta6_hero: None,
             images_loaded: false,
-            image_download_attempted: false,
         };
 
         app.init_paths();
@@ -758,8 +742,17 @@ impl LauncherApp {
             .inner_margin(Margin::symmetric(16.0, 12.0))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("VI").size(36.0).strong().color(Color32::WHITE));
-                    ui.add_space(12.0);
+                    // Show GTA 6 banner/logo if available
+                    if let Some(banner) = &self.gta6_banner {
+                        ui.add(egui::Image::new(banner).fit_to_exact_size(Vec2::new(64.0, 24.0)));
+                        ui.add_space(16.0);
+                    } else if let Some(icon) = &self.gta6_icon {
+                        ui.add(egui::Image::new(icon).fit_to_exact_size(Vec2::new(36.0, 36.0)));
+                        ui.add_space(12.0);
+                    } else {
+                        ui.label(RichText::new("VI").size(36.0).strong().color(Color32::WHITE));
+                        ui.add_space(12.0);
+                    }
 
                     ui.vertical(|ui| {
                         ui.label(RichText::new("GTA VI CO-OP LAUNCHER").size(20.0).strong().color(Color32::WHITE));
@@ -1418,6 +1411,12 @@ impl LauncherApp {
     fn render_install_tab(&mut self, ui: &mut egui::Ui) {
         ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
             ui.add_space(16.0);
+
+            // GTA VI Hero Banner
+            if let Some(hero) = &self.gta6_hero {
+                ui.add(egui::Image::new(hero).fit_to_exact_size(Vec2::new(300.0, 200.0)));
+                ui.add_space(8.0);
+            }
 
             // Scarlett EXE Card
             Frame::none()
@@ -2185,66 +2184,18 @@ impl LauncherApp {
 
 impl App for LauncherApp {
     fn update(&mut self, ctx: &EguiContext, _frame: &mut eframe::Frame) {
-        // Download GTA 6 theme images on first frame
-        if !self.images_loaded && !self.image_download_attempted {
-            download_gta6_images(ctx, self);
+        // Load GTA 6 theme images on first frame
+        if !self.images_loaded {
+            load_gta6_images(ctx, self);
         }
         self.poll_live_status();
 
         TopBottomPanel::top("header").exact_height(72.0).show(ctx, |ui| {
-            Frame::none()
-                .fill(COLOR_HEADER)
-                .inner_margin(Margin::symmetric(16.0, 12.0))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        // Show GTA 6 logo if available
-                        if let Some(logo) = &self.gta6_logo {
-                            ui.add(egui::Image::new(logo).fit_to_exact_size(Vec2::new(48.0, 48.0)));
-                            ui.add_space(12.0);
-                        } else {
-                            ui.label(RichText::new("VI").size(36.0).strong().color(Color32::WHITE));
-                            ui.add_space(12.0);
-                        }
-
-                        ui.vertical(|ui| {
-                            ui.label(RichText::new("GTA VI CO-OP LAUNCHER").size(20.0).strong().color(Color32::WHITE));
-                            ui.label(RichText::new("larp + 2-Player Free-Roam Co-op").size(11.0).color(Color32::from_rgb(0xFF, 0xF0, 0xFA)));
-                        });
-
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.label(RichText::new(format!("Player: {}", self.config.player_name))
-                                .size(12.0).strong().color(Color32::from_rgb(0xFF, 0xF0, 0xFA)));
-                            ui.add_space(16.0);
-                            ui.label(RichText::new(format!("GPU: {} ({})", self.gpu_name, self.gpu_vendor))
-                                .size(10.0).color(Color32::from_rgb(0xFF, 0xE2, 0xF4)));
-                        });
-                    });
-                });
+            self.render_header(ui);
         });
 
         TopBottomPanel::top("status_bar").exact_height(36.0).show(ctx, |ui| {
-            Frame::none()
-                .fill(COLOR_CARD)
-                .inner_margin(Margin::symmetric(16.0, 6.0))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&self.status_message).size(11.0).strong().color(self.status_color));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if self.update_checking {
-                                ui.spinner();
-                                ui.add_space(8.0);
-                                ui.label(RichText::new("Checking updates...").size(10.0).color(COLOR_WARNING));
-                            } else if let Some(release) = &self.latest_release {
-                                let current = Version::parse(LAUNCHER_VERSION).unwrap_or_else(|_| Version::new(0,0,0));
-                                let latest = Version::parse(&release.tag_name.trim_start_matches('v')).unwrap_or_else(|_| Version::new(0,0,0));
-                                if latest > current {
-                                    ui.label(RichText::new(format!("Update: {}", release.tag_name))
-                                        .size(10.0).color(COLOR_WARNING).strong());
-                                }
-                            }
-                        });
-                    });
-                });
+            self.render_status_bar(ui);
         });
 
         TopBottomPanel::bottom("log_panel").exact_height(160.0).resizable(true).show(ctx, |ui| {
@@ -2279,7 +2230,7 @@ impl App for LauncherApp {
             self.render_tab_bar(ui);
             ui.add_space(12.0);
 
-            ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+            egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
                 match self.current_tab {
                     Tab::Play => self.render_play_tab(ui),
                     Tab::Settings => self.render_settings_tab(ui),

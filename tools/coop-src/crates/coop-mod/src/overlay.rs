@@ -1131,27 +1131,27 @@ unsafe fn fill(hdc: *mut c_void, l: i32, t: i32, r: i32, b: i32, col: u32) {
 /// Four rising bars like a phone signal meter.
 unsafe fn draw_signal_bars(hdc: *mut c_void, x: i32, bottom: i32, bars: u8) {
     let on = match bars {
-        4 => rgb(80, 240, 140),
-        3 => rgb(170, 230, 90),
-        2 => rgb(255, 200, 80),
-        1 => rgb(235, 95, 95),
-        _ => rgb(90, 96, 112),
+        4 => rgb(0xA8, 0x9E, 0x22), // Shaded Olive-Gold - excellent
+        3 => rgb(0xD8, 0xCF, 0x2D), // Acid Gold - good
+        2 => rgb(0xF5, 0xBC, 0x42), // Amber - fair
+        1 => rgb(0xE0, 0x56, 0x62), // Error red - poor
+        _ => rgb(0x8A, 0x7A, 0x8F), // Dim - disconnected
     };
     for i in 0..4i32 {
         let h = 5 + i * 4;
-        let col = if (i as u8) < bars { on } else { rgb(60, 66, 84) };
+        let col = if (i as u8) < bars { on } else { rgb(0x2E, 0x24, 0x3A) };
         fill(hdc, x + i * 6, bottom - h, x + i * 6 + 4, bottom, col);
     }
 }
 
-/// Green/amber/red for a value where lower is better.
+/// Color grade for values where lower is better (ping, jitter, etc).
 fn grade_col(v: f32, good: f32, ok: f32) -> u32 {
     if v <= good {
-        rgb(80, 240, 140)
+        rgb(0xA8, 0x9E, 0x22) // Shaded Olive-Gold - good
     } else if v <= ok {
-        rgb(255, 200, 80)
+        rgb(0xD8, 0xCF, 0x2D) // Acid Gold - fair
     } else {
-        rgb(235, 95, 95)
+        rgb(0xE0, 0x56, 0x62) // Error red - poor
     }
 }
 
@@ -1166,9 +1166,9 @@ unsafe fn paint_debug_panel(hdc: *mut c_void, y_off: i32) {
     let font_lbl = CreateFontW(14, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, face.as_ptr());
     let font_val = CreateFontW(15, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 4, 0, face.as_ptr());
 
-    fill(mem_dc, 0, 0, w, h, rgb(12, 14, 21));
-    fill(mem_dc, 0, 0, 5, h, rgb(0, 175, 208));
-    fill(mem_dc, 5, h - 2, w, h, rgb(38, 44, 62));
+    fill(mem_dc, 0, 0, w, h, rgb(0x14, 0x12, 0x15));   // Ink Black
+    fill(mem_dc, 0, 0, 5, h, rgb(0xD8, 0xCF, 0x2D)); // Acid Gold accent bar
+    fill(mem_dc, 5, h - 2, w, h, rgb(0x2E, 0x24, 0x3A));
 
     let snap = UI_STATE
         .lock()
@@ -1180,9 +1180,9 @@ unsafe fn paint_debug_panel(hdc: *mut c_void, y_off: i32) {
 
     SetBkMode(mem_dc, TRANSPARENT_BK);
     let old_font = SelectObject(mem_dc, font_title);
-    SetTextColor(mem_dc, rgb(125, 210, 230));
+    SetTextColor(mem_dc, rgb(0xF5, 0xF2, 0xF7)); // Off-White title
     draw_text_rect(mem_dc, "NETWORK DEBUG", 14, 4, 200, 24, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    SetTextColor(mem_dc, rgb(120, 130, 150));
+    SetTextColor(mem_dc, rgb(0x8A, 0x7A, 0x8F)); // Dim text
     draw_text_rect(
         mem_dc,
         &format!("game {:.0} fps   [F9]", n.game_fps),
@@ -1206,22 +1206,22 @@ unsafe fn paint_debug_panel(hdc: *mut c_void, y_off: i32) {
         (
             "Ping",
             if live { fmt_opt_ms(snap.rtt_ms) } else { dash.clone() },
-            if live { grade_col(rtt, 80.0, 160.0) } else { rgb(120, 130, 150) },
+            if live { grade_col(rtt, 80.0, 160.0) } else { rgb(0x8A, 0x7A, 0x8F) },
         ),
         (
             "Jitter",
             if live { format!("{:.1} ms", n.jitter_ms) } else { dash.clone() },
-            if live { grade_col(n.jitter_ms, 8.0, 20.0) } else { rgb(120, 130, 150) },
+            if live { grade_col(n.jitter_ms, 8.0, 20.0) } else { rgb(0x8A, 0x7A, 0x8F) },
         ),
         (
             "Delay",
             if live { format!("{} ms", n.delay_ms) } else { dash.clone() },
-            rgb(236, 240, 248),
+            rgb(0xF5, 0xF2, 0xF7),
         ),
         (
             "Guessed",
             if live { format!("{:.1} %", n.ext_pct_recent) } else { dash.clone() },
-            if live { grade_col(n.ext_pct_recent, 2.0, 10.0) } else { rgb(120, 130, 150) },
+            if live { grade_col(n.ext_pct_recent, 2.0, 10.0) } else { rgb(0x8A, 0x7A, 0x8F) },
         ),
         (
             "P2 send",
@@ -1230,7 +1230,7 @@ unsafe fn paint_debug_panel(hdc: *mut c_void, y_off: i32) {
             } else {
                 dash.clone()
             },
-            rgb(236, 240, 248),
+            rgb(0xF5, 0xF2, 0xF7),
         ),
         (
             "Last pkt",
@@ -1240,7 +1240,7 @@ unsafe fn paint_debug_panel(hdc: *mut c_void, y_off: i32) {
             },
             match n.ms_since_rx.filter(|_| live) {
                 Some(ms) => grade_col(ms as f32, 100.0, 500.0),
-                None => rgb(120, 130, 150),
+                None => rgb(0x8A, 0x7A, 0x8F),
             },
         ),
         (
@@ -1250,7 +1250,7 @@ unsafe fn paint_debug_panel(hdc: *mut c_void, y_off: i32) {
             } else {
                 dash.clone()
             },
-            rgb(236, 240, 248),
+            rgb(0xF5, 0xF2, 0xF7),
         ),
         (
             "P2 dist",
@@ -1258,18 +1258,18 @@ unsafe fn paint_debug_panel(hdc: *mut c_void, y_off: i32) {
                 .filter(|_| live)
                 .map(|d| format!("{:.1} m", d))
                 .unwrap_or_else(|| dash.clone()),
-            rgb(236, 240, 248),
+            rgb(0xF5, 0xF2, 0xF7),
         ),
         (
             // How often Player 2's puppet is actually moved; should track the game fps.
             "P2 moves",
             if live { format!("{:.0}/s", n.p2_moves_per_sec) } else { dash.clone() },
             if !live {
-                rgb(120, 130, 150)
+                rgb(0x8A, 0x7A, 0x8F)
             } else if n.p2_moves_per_sec >= 10.0 {
-                rgb(120, 220, 140)
+                rgb(0xA8, 0x9E, 0x22)
             } else {
-                rgb(240, 110, 100)
+                rgb(0xE0, 0x56, 0x62)
             },
         ),
         (
@@ -1277,11 +1277,11 @@ unsafe fn paint_debug_panel(hdc: *mut c_void, y_off: i32) {
             "Rebuilds",
             if live { n.p2_rebuilds.to_string() } else { dash.clone() },
             if !live {
-                rgb(120, 130, 150)
+                rgb(0x8A, 0x7A, 0x8F)
             } else if n.p2_rebuilds <= 3 {
-                rgb(236, 240, 248)
+                rgb(0xF5, 0xF2, 0xF7)
             } else {
-                rgb(240, 190, 90)
+                rgb(0xD8, 0xCF, 0x2D)
             },
         ),
         // World sync stats
@@ -1289,24 +1289,24 @@ unsafe fn paint_debug_panel(hdc: *mut c_void, y_off: i32) {
             "Wanted",
             if live { n.wanted_stars.to_string() } else { dash.clone() },
             if !live {
-                rgb(120, 130, 150)
+                rgb(0x8A, 0x7A, 0x8F)
             } else if n.wanted_stars == 0 {
-                rgb(120, 220, 140)
+                rgb(0xA8, 0x9E, 0x22)
             } else if n.wanted_stars <= 2 {
-                rgb(255, 200, 80)
+                rgb(0xD8, 0xCF, 0x2D)
             } else {
-                rgb(235, 95, 95)
+                rgb(0xE0, 0x56, 0x62)
             },
         ),
         (
             "Vehicles",
             if live { n.synced_vehicles.to_string() } else { dash.clone() },
-            rgb(236, 240, 248),
+            rgb(0xF5, 0xF2, 0xF7),
         ),
         (
             "Peds",
             if live { n.synced_peds.to_string() } else { dash.clone() },
-            rgb(236, 240, 248),
+            rgb(0xF5, 0xF2, 0xF7),
         ),
         (
             "Weather",
@@ -1315,7 +1315,7 @@ unsafe fn paint_debug_panel(hdc: *mut c_void, y_off: i32) {
             } else {
                 dash.clone()
             },
-            rgb(236, 240, 248),
+            rgb(0xF5, 0xF2, 0xF7),
         ),
     ];
     let col_w = (w - 20) / 2;
@@ -1323,7 +1323,7 @@ unsafe fn paint_debug_panel(hdc: *mut c_void, y_off: i32) {
         let cx = 14 + (i as i32 % 2) * col_w;
         let cy = 28 + (i as i32 / 2) * 21;
         SelectObject(mem_dc, font_lbl);
-        SetTextColor(mem_dc, rgb(140, 150, 170));
+        SetTextColor(mem_dc, rgb(0xB6, 0x8B, 0x78));
         draw_text_rect(mem_dc, lbl, cx, cy, cx + 64, cy + 20, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         SelectObject(mem_dc, font_val);
         SetTextColor(mem_dc, *col);
@@ -1343,7 +1343,7 @@ unsafe fn paint_debug_panel(hdc: *mut c_void, y_off: i32) {
     let gx1 = w - 14;
     let gy0 = 137;
     let gy1 = h - 10;
-    fill(mem_dc, gx0, gy0, gx1, gy1, rgb(20, 24, 35));
+    fill(mem_dc, gx0, gy0, gx1, gy1, rgb(0x2E, 0x24, 0x3A));
     if !n.ping_history.is_empty() {
         let peak = n.ping_history.iter().cloned().fold(50.0f32, f32::max);
         let span = (gy1 - gy0 - 2) as f32;
@@ -1355,7 +1355,7 @@ unsafe fn paint_debug_panel(hdc: *mut c_void, y_off: i32) {
             fill(mem_dc, x, gy1 - 1 - bh, x + bar_w - 1, gy1 - 1, grade_col(*v, 80.0, 160.0));
         }
         SelectObject(mem_dc, font_lbl);
-        SetTextColor(mem_dc, rgb(120, 130, 150));
+        SetTextColor(mem_dc, rgb(0x8A, 0x7A, 0x8F));
         draw_text_rect(
             mem_dc,
             &format!("ping 60s  peak {:.0} ms", peak),
@@ -1367,7 +1367,7 @@ unsafe fn paint_debug_panel(hdc: *mut c_void, y_off: i32) {
         );
     } else {
         SelectObject(mem_dc, font_lbl);
-        SetTextColor(mem_dc, rgb(120, 130, 150));
+        SetTextColor(mem_dc, rgb(0x8A, 0x7A, 0x8F));
         draw_text_rect(
             mem_dc,
             if live { "collecting ping..." } else { "waiting for Player 2..." },
@@ -1394,7 +1394,7 @@ unsafe fn paint_hud_badge(hdc: *mut c_void, y_off: i32) {
     let bmp = CreateCompatibleBitmap(hdc, HUD_W, HUD_H);
     let old_bmp = SelectObject(mem_dc, bmp);
 
-    let bg_brush = CreateSolidBrush(rgb(15, 17, 25));
+    let bg_brush = CreateSolidBrush(rgb(0x14, 0x12, 0x15));
     let face = to_wide("Segoe UI");
     let font_hud = CreateFontW(15, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 4, 0, face.as_ptr());
 
@@ -1413,11 +1413,11 @@ unsafe fn paint_hud_badge(hdc: *mut c_void, y_off: i32) {
         .unwrap_or_default();
 
     let accent_col = if !snap.net_active {
-        rgb(220, 80, 90)
+        rgb(0xE0, 0x56, 0x62)      // Error red for offline
     } else if snap.peer_connected {
-        rgb(64, 224, 132)
+        rgb(0xA8, 0x9E, 0x22)      // Shaded Olive-Gold for connected
     } else {
-        rgb(255, 195, 72)
+        rgb(0xD8, 0xCF, 0x2D)      // Acid Gold for joining
     };
     let accent_brush = CreateSolidBrush(accent_col);
     let bar = Rect {
@@ -1434,7 +1434,7 @@ unsafe fn paint_hud_badge(hdc: *mut c_void, y_off: i32) {
         right: HUD_W,
         bottom: HUD_H,
     };
-    let border_brush = CreateSolidBrush(rgb(38, 44, 62));
+    let border_brush = CreateSolidBrush(rgb(0xD8, 0xCF, 0x2D)); // Acid Gold
     FillRect(mem_dc, &top_border, border_brush);
 
     SetBkMode(mem_dc, TRANSPARENT_BK);
@@ -1452,7 +1452,7 @@ unsafe fn paint_hud_badge(hdc: *mut c_void, y_off: i32) {
         && !snap.toast.is_empty();
 
     if toast_active {
-        SetTextColor(mem_dc, rgb(255, 220, 120));
+        SetTextColor(mem_dc, rgb(0xF5, 0xBC, 0x42)); // Amber toast text
         draw_text_rect(
             mem_dc,
             &snap.toast,
@@ -1476,7 +1476,7 @@ unsafe fn paint_hud_badge(hdc: *mut c_void, y_off: i32) {
         } else {
             format!("JOIN  |  {} -> {}", my_name, snap.host_addr)
         };
-        SetTextColor(mem_dc, rgb(236, 240, 248));
+        SetTextColor(mem_dc, rgb(0xF5, 0xF2, 0xF7));
         draw_text_rect(
             mem_dc,
             &label,
@@ -1488,7 +1488,7 @@ unsafe fn paint_hud_badge(hdc: *mut c_void, y_off: i32) {
         );
     }
 
-    SetTextColor(mem_dc, rgb(125, 210, 230));
+    SetTextColor(mem_dc, rgb(0xD8, 0xCF, 0x2D)); // Acid Gold
     draw_text_rect(
         mem_dc,
         "[F5]",
@@ -1516,12 +1516,13 @@ unsafe fn paint_menu(hdc: *mut c_void) {
     let bmp = CreateCompatibleBitmap(hdc, MENU_W, MENU_H);
     let old_bmp = SelectObject(mem_dc, bmp);
 
-    let bg_brush = CreateSolidBrush(rgb(15, 17, 24));
-    let header_brush = CreateSolidBrush(rgb(192, 36, 128));
-    let sub_brush = CreateSolidBrush(rgb(24, 28, 40));
-    let sel_brush = CreateSolidBrush(rgb(0, 175, 208));
-    let footer_brush = CreateSolidBrush(rgb(20, 23, 33));
-    let border_brush = CreateSolidBrush(rgb(0, 175, 208));
+    // New GTA VI color palette
+    let bg_brush = CreateSolidBrush(rgb(0x14, 0x12, 0x15));       // Ink Black
+    let header_brush = CreateSolidBrush(rgb(0x5A, 0x13, 0x7E));   // Deep Royal Purple
+    let sub_brush = CreateSolidBrush(rgb(0x2E, 0x24, 0x3A));      // Slightly lighter than bg
+    let sel_brush = CreateSolidBrush(rgb(0xD8, 0xCF, 0x2D));      // Acid Gold
+    let footer_brush = CreateSolidBrush(rgb(0x0E, 0x0B, 0x0F));   // Darker than bg
+    let border_brush = CreateSolidBrush(rgb(0xD8, 0xCF, 0x2D));   // Acid Gold
 
     let face = to_wide("Segoe UI");
     let font_title = CreateFontW(24, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 4, 0, face.as_ptr());
@@ -1563,15 +1564,15 @@ unsafe fn paint_menu(hdc: *mut c_void) {
 
     SetBkMode(mem_dc, TRANSPARENT_BK);
     let old_font = SelectObject(mem_dc, font_title);
-    SetTextColor(mem_dc, rgb(255, 255, 255));
+    SetTextColor(mem_dc, rgb(0xF5, 0xF2, 0xF7)); // Off-White title
     draw_text_rect(mem_dc, "LARP CO-OP", 16, 0, MENU_W - 165, 52, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     let hdr_right = render_data
         .as_ref()
         .map(|(_, _, _, _, s)| format!("{}  [F5]", s.local_player_name))
-        .unwrap_or_else(|| "v3  [F5]".to_string());
+        .unwrap_or_else(|| "v4.2  [F5]".to_string());
     SelectObject(mem_dc, font_sub);
-    SetTextColor(mem_dc, rgb(255, 225, 242));
+    SetTextColor(mem_dc, rgb(0xF5, 0xF2, 0xF7)); // Off-White subtitle
     draw_text_rect(
         mem_dc,
         &hdr_right,
@@ -1601,15 +1602,15 @@ unsafe fn paint_menu(hdc: *mut c_void) {
             "JOINING...".to_string()
         };
         let status_col = if !snap.net_active {
-            rgb(230, 95, 95)
+            rgb(0xE0, 0x56, 0x62)      // Error red for offline
         } else if snap.peer_connected {
-            rgb(80, 240, 140)
+            rgb(0xA8, 0x9E, 0x22)      // Shaded Olive-Gold for connected
         } else {
-            rgb(255, 200, 80)
+            rgb(0xD8, 0xCF, 0x2D)      // Acid Gold for joining
         };
 
         SelectObject(mem_dc, font_small);
-        SetTextColor(mem_dc, rgb(185, 195, 215));
+        SetTextColor(mem_dc, rgb(0xB6, 0x8B, 0x78)); // Dusty Mauve-Tan
         draw_text_rect(mem_dc, page.crumb(), 14, 55, 230, 86, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         SelectObject(mem_dc, font_sub);
         SetTextColor(mem_dc, status_col);
@@ -1646,9 +1647,9 @@ unsafe fn paint_menu(hdc: *mut c_void) {
                     bottom: y1,
                 };
                 FillRect(mem_dc, &r, sel_brush);
-                SetTextColor(mem_dc, rgb(12, 16, 22));
+                SetTextColor(mem_dc, rgb(0x14, 0x12, 0x15)); // Ink Black text on selection
             } else {
-                SetTextColor(mem_dc, rgb(232, 236, 244));
+                SetTextColor(mem_dc, rgb(0xF5, 0xF2, 0xF7)); // Off-White
             }
             draw_text_rect(
                 mem_dc,
@@ -1677,18 +1678,18 @@ unsafe fn paint_menu(hdc: *mut c_void) {
         if needs_scroll {
             let track_t = top_y;
             let track_b = top_y + max_vis as i32 * row_h - 2;
-            fill(mem_dc, MENU_W - 12, track_t, MENU_W - 8, track_b, rgb(38, 44, 62));
+            fill(mem_dc, MENU_W - 12, track_t, MENU_W - 8, track_b, rgb(0x2E, 0x24, 0x3A));
             let span = (track_b - track_t) as f32;
             let thumb_h = (span * max_vis as f32 / rows.len() as f32).max(18.0) as i32;
             let max_scroll = (rows.len() - max_vis) as f32;
             let thumb_t = track_t + ((span - thumb_h as f32) * scroll as f32 / max_scroll) as i32;
-            fill(mem_dc, MENU_W - 12, thumb_t, MENU_W - 8, thumb_t + thumb_h, rgb(0, 175, 208));
+            fill(mem_dc, MENU_W - 12, thumb_t, MENU_W - 8, thumb_t + thumb_h, rgb(0xD8, 0xCF, 0x2D)); // Acid Gold
         }
 
         // Help line for the selected row + position counter
         let help_t = top_y + max_vis as i32 * row_h + 2;
         SelectObject(mem_dc, font_small);
-        SetTextColor(mem_dc, rgb(150, 160, 182));
+        SetTextColor(mem_dc, rgb(0xB6, 0x8B, 0x78)); // Dusty Mauve-Tan
         draw_text_rect(
             mem_dc,
             row_help(page, cursor),
@@ -1698,7 +1699,7 @@ unsafe fn paint_menu(hdc: *mut c_void) {
             help_t + 30,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
         );
-        SetTextColor(mem_dc, rgb(100, 110, 130));
+        SetTextColor(mem_dc, rgb(0x8A, 0x7A, 0x8F)); // Dim text
         draw_text_rect(
             mem_dc,
             &format!("{}/{}", cursor + 1, rows.len()),
@@ -1727,7 +1728,7 @@ unsafe fn paint_menu(hdc: *mut c_void) {
         } else {
             "F6 Send $1k | F7 Car | F8 Log | F9 Debug Panel"
         };
-        SetTextColor(mem_dc, rgb(255, 215, 110));
+        SetTextColor(mem_dc, rgb(0xF5, 0xBC, 0x42)); // Amber toast
         draw_text_rect(
             mem_dc,
             toast_msg,
@@ -1746,7 +1747,7 @@ unsafe fn paint_menu(hdc: *mut c_void) {
         };
         FillRect(mem_dc, &foot_r, footer_brush);
         SelectObject(mem_dc, font_small);
-        SetTextColor(mem_dc, rgb(155, 165, 185));
+        SetTextColor(mem_dc, rgb(0xB6, 0x8B, 0x78)); // Dusty Mauve-Tan
         draw_text_rect(
             mem_dc,
             "UP/DN Move | LT/RT Value | ENTER Select | BKSP Back | F5 Hide",
@@ -2060,17 +2061,17 @@ fn run_overlay_loop() {
     }
 }
 
-/// Colour for a row value: green for on/active, grey for off/unavailable, red for stop.
+/// Colour for a row value: gold for on/active, muted for off/unavailable, red for stop.
 fn value_col(v: &str) -> u32 {
     let u = v.to_ascii_uppercase();
     if u.contains("STOP") {
-        rgb(240, 110, 110)
+        rgb(0xE0, 0x56, 0x62)      // Error red
     } else if u.contains("< ON >") || u.contains("[ACTIVE]") || u.contains("[WORN]") || u.starts_with("LIVE") || u == "ACTIVE" {
-        rgb(80, 240, 140)
+        rgb(0xA8, 0x9E, 0x22)      // Shaded Olive-Gold
     } else if u.contains("< OFF >") || u == "OFF" || u == "OFFLINE" || u == "---" || u == "HOST ONLY" {
-        rgb(110, 118, 135)
+        rgb(0x8A, 0x7A, 0x8F)      // Dim text
     } else {
-        rgb(125, 210, 230)
+        rgb(0xD8, 0xCF, 0x2D)      // Acid Gold
     }
 }
 

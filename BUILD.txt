@@ -1,0 +1,1 @@
+larp.exe built 2026-12-05 from github.com/iceboerg00/larp-amd, commit f6954fc (Windows x64, Rust 1.98.1, MSVC)
