@@ -84,6 +84,8 @@ pub struct SharedBridge {
     pub traffic_out: Option<Vec<TrafficEntry>>,
     /// Joiner: host cars we got into (send a TrafficClaim for each).
     pub traffic_claims_out: Vec<u16>,
+    /// Joiner: host pedestrians we killed (send a TrafficKill for each).
+    pub traffic_kills_out: Vec<u16>,
     /// Host: cars/pedestrians tracked; joiner: copies shown.
     pub traffic_tracked: usize,
     pub traffic_mirrors: usize,
@@ -117,6 +119,8 @@ pub struct SharedBridge {
     pub traffic_in: Option<Vec<TrafficEntry>>,
     /// Host: cars the joiner took.
     pub traffic_claims_in: Vec<u16>,
+    /// Host: pedestrians the joiner killed.
+    pub traffic_kills_in: Vec<u16>,
 }
 
 impl SharedBridge {
@@ -161,6 +165,7 @@ impl SharedBridge {
             outbound_hits: Vec::new(),
             traffic_out: None,
             traffic_claims_out: Vec::new(),
+            traffic_kills_out: Vec::new(),
             traffic_tracked: 0,
             traffic_mirrors: 0,
 
@@ -184,6 +189,7 @@ impl SharedBridge {
             traffic_enabled: true,
             traffic_in: None,
             traffic_claims_in: Vec::new(),
+            traffic_kills_in: Vec::new(),
         }
     }
 
@@ -389,6 +395,8 @@ struct EngineRuntime {
     driver_yield_after: u64,
     /// Host: cars the joiner took, applied on the next frame with a live player.
     pending_traffic_claims: Vec<u16>,
+    /// Host: pedestrians the joiner killed, applied on the next frame with a live player.
+    pending_traffic_kills: Vec<u16>,
     /// Traffic sync (host: scan and send; joiner: show the host's traffic).
     traffic: TrafficRuntime,
     traffic_enabled: bool,
@@ -552,6 +560,7 @@ pub fn install_engine_hook(
             p2_ignore_remote_dead: false,
             p2_corpses: Vec::new(),
             pending_traffic_claims: Vec::new(),
+            pending_traffic_kills: Vec::new(),
             traffic: TrafficRuntime::new(),
             traffic_enabled: true,
             p2_story_double: Entity::NONE,
@@ -714,6 +723,10 @@ impl EngineRuntime {
                 let claims = std::mem::take(&mut sh.traffic_claims_in);
                 if !claims.is_empty() {
                     self.pending_traffic_claims.extend(claims);
+                }
+                let kills = std::mem::take(&mut sh.traffic_kills_in);
+                if !kills.is_empty() {
+                    self.pending_traffic_kills.extend(kills);
                 }
                 let hits = std::mem::take(&mut sh.inbound_hits);
                 let txs = std::mem::take(&mut sh.inbound_transfers);
@@ -1259,6 +1272,9 @@ impl EngineRuntime {
             let room = 64usize.saturating_sub(sh.traffic_claims_out.len());
             let n = room.min(self.traffic.outbound_claims.len());
             sh.traffic_claims_out.extend(self.traffic.outbound_claims.drain(..n));
+            let room = 64usize.saturating_sub(sh.traffic_kills_out.len());
+            let n = room.min(self.traffic.outbound_kills.len());
+            sh.traffic_kills_out.extend(self.traffic.outbound_kills.drain(..n));
             let st = self.traffic.stats();
             sh.traffic_tracked = st.tracked;
             sh.traffic_mirrors = st.mirrors;
@@ -3100,16 +3116,22 @@ impl EngineRuntime {
             if self.role == Role::Join {
                 self.traffic.reset(&self.natives, self.base);
                 self.pending_traffic_claims.clear();
+                self.pending_traffic_kills.clear();
             } else if live {
-                // Off on the host: still remove the cars the joiner already took.
+                // Off on the host: still remove the cars the joiner already took,
+                // and still drop pedestrians they already killed.
                 let keep = [self.p2_ped, self.p2_veh];
                 let players = Players { me, my_pos: local_pos, peer_pos, exclude: &keep };
                 for id in std::mem::take(&mut self.pending_traffic_claims) {
                     self.traffic.host_claim(&self.natives, id, &players);
                 }
+                for id in std::mem::take(&mut self.pending_traffic_kills) {
+                    self.traffic.host_kill(&self.natives, id);
+                }
             } else {
                 // Keep the claims for when we are back (a reload, a death screen).
                 self.pending_traffic_claims.truncate(64);
+                self.pending_traffic_kills.truncate(64);
             }
             events.append(&mut self.traffic.events);
             return None;
@@ -3155,10 +3177,14 @@ impl EngineRuntime {
                 for id in std::mem::take(&mut self.pending_traffic_claims) {
                     self.traffic.host_claim(&self.natives, id, &players);
                 }
+                for id in std::mem::take(&mut self.pending_traffic_kills) {
+                    self.traffic.host_kill(&self.natives, id);
+                }
                 self.traffic.host_tick(&self.natives, self.frames_run, &players)
             }
             Role::Join => {
                 self.pending_traffic_claims.clear();
+                self.pending_traffic_kills.clear();
                 self.traffic.joiner_tick(
                     &self.natives,
                     &mut self.spawn_ctx,

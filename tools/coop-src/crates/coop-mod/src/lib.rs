@@ -679,6 +679,7 @@ fn run_worker() {
         let mut outbound_hits: Vec<(u32, f32, bool)> = Vec::new();
         let mut traffic_batch: Option<Vec<coop_proto::packet::TrafficEntry>> = None;
         let mut traffic_claims: Vec<u16> = Vec::new();
+        let mut traffic_kills: Vec<u16> = Vec::new();
         if let Ok(mut sh) = SHARED.lock() {
             for ev in sh.log_events.drain(..) {
                 log.info(&format!("[ENGINE] {}", ev));
@@ -687,6 +688,7 @@ fn run_worker() {
             outbound_hits.extend(sh.outbound_hits.drain(..));
             traffic_batch = sh.traffic_out.take();
             traffic_claims.append(&mut sh.traffic_claims_out);
+            traffic_kills.append(&mut sh.traffic_kills_out);
         }
         // Traffic sync: the host sends its newest batch; the joiner says which cars it took
         // (twice, UDP may drop one; the host ignores a repeat).
@@ -703,6 +705,14 @@ fn run_worker() {
             if cfg.role == Role::Join {
                 for id in traffic_claims {
                     let bytes = Packet::TrafficClaim { id }.encode();
+                    for _ in 0..2 {
+                        if tr.sock.send_to(&bytes, p.addr).is_ok() {
+                            p.tx_packets += 1;
+                        }
+                    }
+                }
+                for id in traffic_kills {
+                    let bytes = Packet::TrafficKill { id }.encode();
                     for _ in 0..2 {
                         if tr.sock.send_to(&bytes, p.addr).is_ok() {
                             p.tx_packets += 1;
@@ -1832,6 +1842,21 @@ fn handle_packet(
                         if let Ok(mut sh) = SHARED.lock() {
                             if sh.traffic_claims_in.len() < 64 && !sh.traffic_claims_in.contains(&id) {
                                 sh.traffic_claims_in.push(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Packet::TrafficKill { id } => {
+            if let Some(ref mut p) = peer {
+                if p.addr == src {
+                    p.last_rx = Instant::now();
+                    p.rx_packets += 1;
+                    if cfg.role == Role::Host && cfg.traffic_sync {
+                        if let Ok(mut sh) = SHARED.lock() {
+                            if sh.traffic_kills_in.len() < 64 && !sh.traffic_kills_in.contains(&id) {
+                                sh.traffic_kills_in.push(id);
                             }
                         }
                     }

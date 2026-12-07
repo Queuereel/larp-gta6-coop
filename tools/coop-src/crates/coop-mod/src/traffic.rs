@@ -9,8 +9,9 @@
 //!   Getting into a copy makes the car the joiner's: a `TrafficClaim` tells the host to drop
 //!   its own copy, and the usual vehicle sync takes over.
 //!
-//! Not synced: what the copies do on their own (a copy the joiner shoots dies only for the
-//! joiner), police, and anything the host's probes do not find.
+//! A pedestrian the joiner kills is reported back (`TrafficKill`); the host kills its own
+//! and the next batch carries `TRAFFIC_DEAD`. Not synced: police, a wrecked car, and
+//! anything the host's probes do not find.
 
 use crate::natives::{Entity, NativeTable, Vec3};
 use crate::spawner::{AsyncSpawnJob, SpawnContext, SpawnKind, SpawnOutcome};
@@ -149,6 +150,8 @@ pub struct TrafficRuntime {
     /// The players are close enough for the host's traffic to stand in for ours.
     covering: bool,
     pub outbound_claims: Vec<u16>,
+    /// Pedestrian copies we killed, for the host to kill its own.
+    pub outbound_kills: Vec<u16>,
     pub events: Vec<String>,
     announced: bool,
 }
@@ -169,6 +172,7 @@ impl TrafficRuntime {
             claimed: HashSet::new(),
             covering: false,
             outbound_claims: Vec::new(),
+            outbound_kills: Vec::new(),
             events: Vec::new(),
             announced: false,
         }
@@ -225,6 +229,21 @@ impl TrafficRuntime {
         }
         natives.delete_vehicle(t.ent);
         self.events.push(format!("Traffic: Player 2 took car #{} - removed our copy", id));
+    }
+
+    /// The joiner killed pedestrian `id`: drop our copy too, so the next batch says it is dead.
+    pub fn host_kill(&mut self, natives: &NativeTable, id: u16) {
+        let Some(t) = self.tracked.iter().find(|t| t.id == id && t.ped) else {
+            return;
+        };
+        let ent = t.ent;
+        if !natives.does_entity_exist(ent) || natives.is_entity_dead(ent) {
+            return;
+        }
+        natives.set_entity_invincible(ent, false);
+        natives.set_entity_health(ent, 0);
+        self.events
+            .push(format!("Traffic: Player 2 killed pedestrian #{} - ours is down too", id));
     }
 
     /// Probes and, when one is due, the batch to send.
@@ -486,7 +505,8 @@ impl TrafficRuntime {
 
         self.tick_spawner(natives, ctx, players, now);
 
-        // Move the copies.
+        // Move the copies. A pedestrian that died here is reported once, after the borrow ends.
+        let mut killed = Vec::new();
         for (id, m) in self.mirrors.iter_mut() {
             let Some((e, at)) = self.latest.get(id) else {
                 continue;
@@ -495,11 +515,14 @@ impl TrafficRuntime {
                 continue;
             }
             if m.ped {
-                drive_ped(natives, m, e, *at, now, frame);
+                if drive_ped(natives, m, e, *at, now, frame) {
+                    killed.push(*id);
+                }
             } else {
                 drive_vehicle(natives, m.ent, e, *at, now);
             }
         }
+        self.outbound_kills.extend(killed);
         // Copies that vanished under us (despawned by the game) are spawned again.
         self.mirrors.retain(|_, m| {
             let alive = natives.does_entity_exist(m.ent);
@@ -718,9 +741,10 @@ fn drive_vehicle(natives: &NativeTable, veh: Entity, e: &TrafficEntry, at: Insta
     }
 }
 
-fn drive_ped(natives: &NativeTable, m: &mut Mirror, e: &TrafficEntry, at: Instant, now: Instant, frame: u64) {
+/// `true` the frame our copy just died, so the caller can tell the host once.
+fn drive_ped(natives: &NativeTable, m: &mut Mirror, e: &TrafficEntry, at: Instant, now: Instant, frame: u64) -> bool {
     if m.locally_dead {
-        return;
+        return false;
     }
     if e.flags & TRAFFIC_DEAD != 0 {
         if !m.dead_applied {
@@ -728,26 +752,25 @@ fn drive_ped(natives: &NativeTable, m: &mut Mirror, e: &TrafficEntry, at: Instan
             natives.set_entity_invincible(m.ent, false);
             natives.set_entity_health(m.ent, 0);
         }
-        return;
+        return false;
     }
     if frame % 15 == 0 && natives.is_entity_dead(m.ent) {
-        // We killed our copy: it stays down here (the host's one lives on).
         m.locally_dead = true;
-        return;
+        return true;
     }
     let target = predicted(e, at, now);
     let Some(cur) = natives.get_entity_coords(m.ent).map(|v| v.to_arr()) else {
-        return;
+        return false;
     };
     let dist = dist3(cur, target);
     if dist > SNAP_PED_M {
         natives.set_entity_coords_no_offset(m.ent, Vec3::from_arr(target));
         natives.set_entity_heading(m.ent, e.heading);
         m.next_walk_frame = 0;
-        return;
+        return false;
     }
     if frame < m.next_walk_frame {
-        return;
+        return false;
     }
     let speed = (e.vel[0] * e.vel[0] + e.vel[1] * e.vel[1]).sqrt();
     if speed > 0.6 || dist > 1.2 {
@@ -764,6 +787,7 @@ fn drive_ped(natives: &NativeTable, m: &mut Mirror, e: &TrafficEntry, at: Instan
     } else {
         m.next_walk_frame = frame + 20;
     }
+    false
 }
 
 fn dist3(a: [f32; 3], b: [f32; 3]) -> f32 {

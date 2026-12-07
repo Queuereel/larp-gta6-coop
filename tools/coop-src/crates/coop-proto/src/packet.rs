@@ -218,6 +218,11 @@ pub enum Packet {
     TrafficClaim {
         id: u16,
     },
+    /// Traffic sync (joiner -> host): the joiner killed this pedestrian copy. The host
+    /// kills its own one, so the next batch carries `TRAFFIC_DEAD`. Older mods ignore the kind.
+    TrafficKill {
+        id: u16,
+    },
 }
 
 /// One ambient vehicle or pedestrian in the host's world.
@@ -479,6 +484,10 @@ impl Packet {
                 buf.push(32);
                 buf.extend_from_slice(&id.to_le_bytes());
             }
+            Packet::TrafficKill { id } => {
+                buf.push(33);
+                buf.extend_from_slice(&id.to_le_bytes());
+            }
         }
         buf
     }
@@ -672,6 +681,7 @@ impl Packet {
                 Ok(Packet::TrafficBatch { seq, entries })
             }
             32 => Ok(Packet::TrafficClaim { id: r.read_u16()? }),
+            33 => Ok(Packet::TrafficKill { id: r.read_u16()? }),
             other => Err(DecodeError::UnknownKind(other)),
         }
     }
@@ -963,6 +973,8 @@ mod tests {
 
         let claim = Packet::TrafficClaim { id: 513 };
         assert_eq!(Packet::decode(&claim.encode()).unwrap(), claim);
+        let kill = Packet::TrafficKill { id: 514 };
+        assert_eq!(Packet::decode(&kill.encode()).unwrap(), kill);
     }
 
     #[test]
