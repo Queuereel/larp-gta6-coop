@@ -7,6 +7,7 @@ mod overlay;
 mod profile;
 mod remote;
 mod spawner;
+mod traffic;
 mod wardrobe;
 mod win32;
 
@@ -359,6 +360,7 @@ fn run_worker() {
     let mut jitter = RemotePlayerBuf;
     let mut veh_jitter = RemoteVehicleBuf;
     let mut peer: Option<PeerConnection> = None;
+    let mut traffic_seq: u32 = 0;
     let mut transport: Option<ActiveTransport> = if cfg.auto_connect {
         start_transport(&cfg, &mut log)
     } else {
@@ -637,6 +639,17 @@ fn run_worker() {
                         "PvP OFF - you can't hurt each other"
                     });
                 }
+                MenuCommand::ToggleTraffic => {
+                    cfg.traffic_sync = !cfg.traffic_sync;
+                    let _ = write_ini_and_track(&ini_path, &cfg, &mut last_ini_mtime);
+                    apply_gameplay_cfg(&cfg);
+                    log.info(&format!("Traffic sync -> {}", if cfg.traffic_sync { "on" } else { "off" }));
+                    overlay::set_toast(if cfg.traffic_sync {
+                        "Traffic sync ON (the host's cars and people show for the joiner)"
+                    } else {
+                        "Traffic sync OFF (each game has its own traffic)"
+                    });
+                }
                 MenuCommand::TogglePartnerBody => {
                     cfg.partner_story = !cfg.partner_story;
                     let _ = write_ini_and_track(&ini_path, &cfg, &mut last_ini_mtime);
@@ -662,12 +675,39 @@ fn run_worker() {
         // 3. Drain engine events & outbound cash transfers
         let mut outbound_txs: Vec<(u32, i64, String)> = Vec::new();
         let mut outbound_hits: Vec<(u32, f32, bool)> = Vec::new();
+        let mut traffic_batch: Option<Vec<coop_proto::packet::TrafficEntry>> = None;
+        let mut traffic_claims: Vec<u16> = Vec::new();
         if let Ok(mut sh) = SHARED.lock() {
             for ev in sh.log_events.drain(..) {
                 log.info(&format!("[ENGINE] {}", ev));
             }
             outbound_txs.extend(sh.outbound_transfers.drain(..));
             outbound_hits.extend(sh.outbound_hits.drain(..));
+            traffic_batch = sh.traffic_out.take();
+            traffic_claims.append(&mut sh.traffic_claims_out);
+        }
+        // Traffic sync: the host sends its newest batch; the joiner says which cars it took
+        // (twice, UDP may drop one; the host ignores a repeat).
+        if let (Some(ref tr), Some(ref mut p)) = (&transport, &mut peer) {
+            if cfg.traffic_sync && cfg.role == Role::Host {
+                if let Some(entries) = traffic_batch {
+                    traffic_seq = traffic_seq.wrapping_add(1);
+                    let bytes = Packet::TrafficBatch { seq: traffic_seq, entries }.encode();
+                    if tr.sock.send_to(&bytes, p.addr).is_ok() {
+                        p.tx_packets += 1;
+                    }
+                }
+            }
+            if cfg.role == Role::Join {
+                for id in traffic_claims {
+                    let bytes = Packet::TrafficClaim { id }.encode();
+                    for _ in 0..2 {
+                        if tr.sock.send_to(&bytes, p.addr).is_ok() {
+                            p.tx_packets += 1;
+                        }
+                    }
+                }
+            }
         }
         // PvP hits: each sent twice (UDP may drop one); the other side ignores repeats.
         if let (Some(ref tr), Some(ref mut p)) = (&transport, &mut peer) {
@@ -1757,6 +1797,34 @@ fn handle_packet(
                 }
             }
         }
+        Packet::TrafficBatch { entries, .. } => {
+            if let Some(ref mut p) = peer {
+                if p.addr == src {
+                    p.last_rx = Instant::now();
+                    p.rx_packets += 1;
+                    if cfg.traffic_sync && cfg.role == Role::Join {
+                        if let Ok(mut sh) = SHARED.lock() {
+                            sh.traffic_in = Some(entries);
+                        }
+                    }
+                }
+            }
+        }
+        Packet::TrafficClaim { id } => {
+            if let Some(ref mut p) = peer {
+                if p.addr == src {
+                    p.last_rx = Instant::now();
+                    p.rx_packets += 1;
+                    if cfg.role == Role::Host {
+                        if let Ok(mut sh) = SHARED.lock() {
+                            if sh.traffic_claims_in.len() < 64 && !sh.traffic_claims_in.contains(&id) {
+                                sh.traffic_claims_in.push(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // Save-sync requests are answered in the receive loop; a game never receives
         // SaveInfo/SaveChunk (only the joiner's launcher does).
         Packet::SaveRequest { .. }
@@ -1888,6 +1956,7 @@ fn reload_config_live(
     cfg.log_level = new_cfg.log_level;
     cfg.pvp = new_cfg.pvp;
     cfg.partner_story = new_cfg.partner_story;
+    cfg.traffic_sync = new_cfg.traffic_sync;
     cfg.key_menu = new_cfg.key_menu;
     cfg.key_debug = new_cfg.key_debug;
     cfg.key_cash = new_cfg.key_cash;
@@ -1951,18 +2020,20 @@ fn apply_gameplay_cfg(cfg: &CoopConfig) {
     if let Ok(mut sh) = SHARED.lock() {
         sh.pvp_enabled = cfg.pvp;
         sh.partner_story = cfg.partner_story;
+        sh.traffic_enabled = cfg.traffic_sync;
     }
-    let (pvp, story) = (cfg.pvp, cfg.partner_story);
+    let (pvp, story, traffic) = (cfg.pvp, cfg.partner_story, cfg.traffic_sync);
     overlay::update_snapshot(|ui| {
         ui.pvp_enabled = pvp;
         ui.partner_story = story;
+        ui.traffic_sync = traffic;
     });
 }
 
 fn hotkeys_line(cfg: &CoopConfig) -> String {
     use coop_proto::config::key_name;
     format!(
-        "Hotkeys: [{}] Co-op Menu | [{}] Send $1,000 | [{}] Personal Car | [{}] Log Snapshot | [{}] Network Debug Panel | PvP={} | partner_body={}",
+        "Hotkeys: [{}] Co-op Menu | [{}] Send $1,000 | [{}] Personal Car | [{}] Log Snapshot | [{}] Network Debug Panel | PvP={} | partner_body={} | traffic_sync={}",
         key_name(cfg.key_menu),
         key_name(cfg.key_cash),
         key_name(cfg.key_car),
@@ -1970,6 +2041,7 @@ fn hotkeys_line(cfg: &CoopConfig) -> String {
         key_name(cfg.key_debug),
         if cfg.pvp { "on" } else { "off" },
         if cfg.partner_story { "story" } else { "spawned" },
+        if cfg.traffic_sync { "on" } else { "off" },
     )
 }
 

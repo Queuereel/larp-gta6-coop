@@ -10,9 +10,10 @@ use coop_proto::hash::{
 };
 use coop_proto::jitter::lerp_angle_rad;
 use coop_proto::packet::{
-    OutfitSync, PeerSaveRestore, PlayerState, ProfileSync, VehicleState, FLAG_DEAD,
+    OutfitSync, PeerSaveRestore, PlayerState, ProfileSync, TrafficEntry, VehicleState, FLAG_DEAD,
     FLAG_IN_VEHICLE, FLAG_ON_FOOT, FLAG_SPRINTING,
 };
+use crate::traffic::{Players, TrafficRuntime};
 use coop_proto::sync::{self as rules, Debounce, VEH_ID_FIRST, VEH_ID_RECEIVER_OWNED};
 use std::f32::consts::{PI, TAU};
 use std::ffi::c_void;
@@ -386,6 +387,18 @@ struct EngineRuntime {
     p2_corpses: Vec<Entity>,
     /// Earliest frame we may move ourselves off a driver seat Player 2 already holds.
     driver_yield_after: u64,
+    /// Host: cars the joiner took, applied on the next frame with a live player.
+    pending_traffic_claims: Vec<u16>,
+    /// Traffic sync (host: scan and send; joiner: show the host's traffic).
+    traffic: TrafficRuntime,
+    traffic_enabled: bool,
+    /// Our own story Jason/Lucia that Player 2 is playing: hidden while their puppet is shown,
+    /// so the character is not in our world twice (and does not stand in the way).
+    p2_story_double: Entity,
+    p2_story_double_hash: u32,
+    /// Our world's story Jason and Lucia (never sent as traffic), refreshed now and then.
+    story_peds: [Entity; 2],
+    story_peds_frame: u64,
 }
 
 /// Bodies of Player 2 kept in the world at once.
@@ -538,6 +551,13 @@ pub fn install_engine_hook(
             local_dead_prev: false,
             p2_ignore_remote_dead: false,
             p2_corpses: Vec::new(),
+            pending_traffic_claims: Vec::new(),
+            traffic: TrafficRuntime::new(),
+            traffic_enabled: true,
+            p2_story_double: Entity::NONE,
+            p2_story_double_hash: 0,
+            story_peds: [Entity::NONE; 2],
+            story_peds_frame: 0,
             driver_yield_after: 0,
         };
 
@@ -687,6 +707,14 @@ impl EngineRuntime {
                 }
                 self.pvp = sh.pvp_enabled;
                 self.partner_story = sh.partner_story;
+                self.traffic_enabled = sh.traffic_enabled;
+                if let Some(batch) = sh.traffic_in.take() {
+                    self.traffic.joiner_batch(batch);
+                }
+                let claims = std::mem::take(&mut sh.traffic_claims_in);
+                if !claims.is_empty() {
+                    self.pending_traffic_claims.extend(claims);
+                }
                 let hits = std::mem::take(&mut sh.inbound_hits);
                 let txs = std::mem::take(&mut sh.inbound_transfers);
                 let cmds = std::mem::take(&mut sh.engine_cmds);
@@ -1170,6 +1198,21 @@ impl EngineRuntime {
         if self.frames_run % 120 == 0 {
             self.prune_my_vehicle_ids();
         }
+
+        // 8b. Hide our own copy of the protagonist Player 2 plays; then traffic sync.
+        if peer_connected && has_live_player {
+            if self.frames_run % 60 == 0 {
+                let remote_char = remote_player.as_ref().map_or(0, |rp| rp.char_hash);
+                self.tick_story_double(me, remote_char, &mut events);
+            }
+        }
+        let traffic_out = self.tick_traffic(
+            me,
+            local_pos,
+            peer_connected && has_live_player,
+            remote_player.as_ref().map(|rp| rp.pos),
+            &mut events,
+        );
         // One PvP summary line a second instead of one per bullet.
         if self.frames_run.saturating_sub(self.pvp_last_log_frame) >= 30
             && (self.pvp_dealt_pct > 0.0 || self.pvp_taken_pct > 0.0)
@@ -1207,6 +1250,17 @@ impl EngineRuntime {
             sh.local_clock = local_clock;
             sh.local_profile = prof_sync;
             sh.local_dead = local_dead;
+            if traffic_out.is_some() {
+                sh.traffic_out = traffic_out;
+            }
+            if sh.traffic_claims_out.len() < 64 {
+                sh.traffic_claims_out.append(&mut self.traffic.outbound_claims);
+            } else {
+                self.traffic.outbound_claims.clear();
+            }
+            let st = self.traffic.stats();
+            sh.traffic_tracked = st.tracked;
+            sh.traffic_mirrors = st.mirrors;
             for h in outbound_hits {
                 if sh.outbound_hits.len() < 64 {
                     sh.outbound_hits.push(h);
@@ -2974,7 +3028,143 @@ impl EngineRuntime {
         }
     }
 
+    /// Hides our own story Jason/Lucia while Player 2 plays that character and is shown as a
+    /// spawned ped, so there are not two of them (ours following us around like in the story).
+    fn tick_story_double(&mut self, me: Entity, remote_char: u32, events: &mut Vec<String>) {
+        let hide = !self.p2_is_perschar
+            && rules::is_story_char(remote_char)
+            && remote_char != self.local_char_hash;
+        if !hide || remote_char != self.p2_story_double_hash {
+            self.restore_story_double(me);
+        }
+        if !hide {
+            return;
+        }
+        let pc = self.natives.create_persistent_character(remote_char);
+        if !self.natives.is_persistent_character_valid(pc) {
+            return;
+        }
+        let ped = self.natives.get_perschar_ped_index(pc);
+        if !ped.is_valid()
+            || ped == me
+            || ped == self.p2_ped
+            || ped == self.saved_story_ped
+            || !self.natives.does_entity_exist(ped)
+        {
+            return;
+        }
+        if self.p2_story_double != ped {
+            self.restore_story_double(me);
+            events.push(format!(
+                "Hiding our own {} while Player 2 plays them",
+                char_display_name(remote_char)
+            ));
+        }
+        self.natives.set_entity_visible(ped, false);
+        self.natives.set_entity_collision(ped, false);
+        self.natives.freeze_entity_position(ped, true);
+        self.natives.set_entity_invincible(ped, true);
+        self.p2_story_double = ped;
+        self.p2_story_double_hash = remote_char;
+    }
+
+    /// Gives back the story ped `tick_story_double` hid.
+    fn restore_story_double(&mut self, me: Entity) {
+        let ped = self.p2_story_double;
+        if ped.is_valid()
+            && ped != me
+            && ped != self.p2_ped
+            && ped != self.saved_story_ped
+            && self.natives.does_entity_exist(ped)
+        {
+            self.natives.set_entity_invincible(ped, false);
+            self.natives.freeze_entity_position(ped, false);
+            self.natives.set_entity_collision(ped, true);
+            self.natives.set_entity_visible(ped, true);
+        }
+        self.p2_story_double = Entity::NONE;
+        self.p2_story_double_hash = 0;
+    }
+
+    /// Traffic sync for this frame. Returns a batch for the network thread when one is due.
+    fn tick_traffic(
+        &mut self,
+        me: Entity,
+        local_pos: [f32; 3],
+        live: bool,
+        peer_pos: Option<[f32; 3]>,
+        events: &mut Vec<String>,
+    ) -> Option<Vec<TrafficEntry>> {
+        if !live || !self.traffic_enabled {
+            if !live || self.role == Role::Join {
+                self.traffic.reset(&self.natives, self.base);
+            }
+            self.pending_traffic_claims.clear();
+            events.append(&mut self.traffic.events);
+            return None;
+        }
+        if self.frames_run.saturating_sub(self.story_peds_frame) >= 120 || self.story_peds_frame == 0 {
+            self.story_peds_frame = self.frames_run.max(1);
+            for (i, ch) in [CHAR_JASON, CHAR_LUCIA].into_iter().enumerate() {
+                let pc = self.natives.create_persistent_character(ch);
+                self.story_peds[i] = if self.natives.is_persistent_character_valid(pc) {
+                    self.natives.get_perschar_ped_index(pc)
+                } else {
+                    Entity::NONE
+                };
+            }
+        }
+        let my_vehicle = if self.natives.is_ped_in_any_vehicle(me) {
+            self.natives.get_vehicle_ped_is_using(me)
+        } else {
+            Entity::NONE
+        };
+        let mut exclude: Vec<Entity> = vec![
+            self.p2_ped,
+            self.p2_veh,
+            my_vehicle,
+            self.saved_story_ped,
+            self.borrowed_npc_ped,
+            self.p2_story_double,
+            self.story_peds[0],
+            self.story_peds[1],
+        ];
+        exclude.extend(self.p2_corpses.iter().copied());
+        // Our own cars (the ones the vehicle sync already shows the other player).
+        exclude.extend(self.my_veh_ids.iter().map(|(e, _)| *e));
+        exclude.retain(|e| e.is_valid());
+        let players = Players {
+            me,
+            my_pos: local_pos,
+            peer_pos,
+            exclude: &exclude,
+        };
+        let out = match self.role {
+            Role::Host => {
+                for id in std::mem::take(&mut self.pending_traffic_claims) {
+                    self.traffic.host_claim(&self.natives, id, &players);
+                }
+                self.traffic.host_tick(&self.natives, self.frames_run, &players)
+            }
+            Role::Join => {
+                self.pending_traffic_claims.clear();
+                self.traffic.joiner_tick(
+                    &self.natives,
+                    &mut self.spawn_ctx,
+                    self.base,
+                    self.frames_run,
+                    &players,
+                );
+                None
+            }
+        };
+        events.append(&mut self.traffic.events);
+        out
+    }
+
     fn despawn_player2(&mut self, events: &mut Vec<String>) {
+        let me = self.natives.player_ped_id();
+        self.restore_story_double(me);
         self.p2_ped_spawner.cancel(self.base, &self.natives);
         self.p2_veh_spawner.cancel(self.base, &self.natives);
         self.p2_perschar_job = None;

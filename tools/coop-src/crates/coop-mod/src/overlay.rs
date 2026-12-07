@@ -239,6 +239,7 @@ pub enum MenuCommand {
     // PvP & partner body (handled by the network thread: they change coop.ini)
     TogglePvp,
     TogglePartnerBody,
+    ToggleTraffic,
 }
 
 /// Hotkeys the overlay thread polls (virtual-key codes, set from coop.ini).
@@ -331,6 +332,8 @@ pub struct MenuSnapshot {
     pub net: NetDebug,
     pub pvp_enabled: bool,
     pub partner_story: bool,
+    /// Traffic sync on (coop.ini `traffic_sync`).
+    pub traffic_sync: bool,
 }
 
 impl Default for MenuSnapshot {
@@ -367,6 +370,7 @@ impl Default for MenuSnapshot {
             net: NetDebug::default(),
             pvp_enabled: true,
             partner_story: false,
+            traffic_sync: true,
         }
     }
 }
@@ -408,6 +412,7 @@ fn row_help(page: Page, idx: usize) -> &'static str {
         (Page::Main, 6) => "Start or stop the co-op connection right now.",
         (Page::Main, 7) => "On: punches and bullets hurt the other player.",
         (Page::Main, 8) => "Spawned ped is always visible; Story may hide.",
+        (Page::Main, 9) => "Joiner sees the host's cars and people (host decides).",
         (Page::Connection, 1) => "Copy a name to the clipboard, then press Enter.",
         (Page::Connection, 2) => "Left/Right switches between Host and Join.",
         (Page::Connection, 3) => "Opens your router port automatically (reconnect).",
@@ -624,6 +629,10 @@ impl MenuUiState {
                                 "< Spawned Ped >"
                             }
                             .into(),
+                        },
+                        MenuRow {
+                            label: "Traffic & NPC Sync".into(),
+                            value: if s.traffic_sync { "< On >" } else { "< Off >" }.into(),
                         },
                     ],
                 )
@@ -956,6 +965,7 @@ impl MenuUiState {
             (Page::Network, 0) => self.commands.push(MenuCommand::ToggleDebugPanel),
             (Page::Main, 7) => self.commands.push(MenuCommand::TogglePvp),
             (Page::Main, 8) => self.commands.push(MenuCommand::TogglePartnerBody),
+            (Page::Main, 9) => self.commands.push(MenuCommand::ToggleTraffic),
             (Page::Connection, 4) => {
                 self.commands.push(MenuCommand::ToggleHudBadge);
             }
@@ -1013,6 +1023,7 @@ impl MenuUiState {
             (Page::Main, 6) => self.commands.push(MenuCommand::SetNetActive(!self.snap.net_active)),
             (Page::Main, 7) => self.commands.push(MenuCommand::TogglePvp),
             (Page::Main, 8) => self.commands.push(MenuCommand::TogglePartnerBody),
+            (Page::Main, 9) => self.commands.push(MenuCommand::ToggleTraffic),
 
             (Page::Connection, 0) => {
                 self.commands.push(MenuCommand::SetNetActive(!self.snap.net_active))

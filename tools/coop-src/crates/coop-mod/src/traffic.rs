@@ -41,6 +41,10 @@ const ENTRY_STALE_MS: u128 = 2_000;
 /// Joiner: without a batch for this long, our own traffic comes back and the copies go.
 const BATCHES_STOPPED_MS: u128 = 3_000;
 const MAX_MIRRORS: usize = MAX_TRAFFIC_ENTRIES;
+/// The game only fills the streets around its own player, so the host's traffic can stand in
+/// for the joiner's only while the players are this close (start / stop, with some slack).
+const COVER_START_M: f32 = 200.0;
+const COVER_STOP_M: f32 = 260.0;
 /// A spawn that failed is not retried for this long.
 const RETRY_FAILED_MS: u128 = 10_000;
 const SNAP_VEHICLE_M: f32 = 9.0;
@@ -100,7 +104,6 @@ struct Mirror {
     driver: Entity,
     driver_model: u64,
     driver_failed: bool,
-    model: u64,
     dead_applied: bool,
     locally_dead: bool,
     next_walk_frame: u64,
@@ -108,7 +111,8 @@ struct Mirror {
 
 #[derive(Clone, Copy)]
 enum Spawning {
-    Body(u16),
+    /// A copy of entry `id`; `bool` = a pedestrian.
+    Body(u16, bool),
     Driver(u16),
 }
 
@@ -143,6 +147,8 @@ pub struct TrafficRuntime {
     failed: HashMap<u64, Instant>,
     claimed: HashSet<u16>,
     using_check_frame: u64,
+    /// The players are close enough for the host's traffic to stand in for ours.
+    covering: bool,
     pub outbound_claims: Vec<u16>,
     pub events: Vec<String>,
     announced: bool,
@@ -163,6 +169,7 @@ impl TrafficRuntime {
             failed: HashMap::new(),
             claimed: HashSet::new(),
             using_check_frame: 0,
+            covering: false,
             outbound_claims: Vec::new(),
             events: Vec::new(),
             announced: false,
@@ -186,6 +193,16 @@ impl TrafficRuntime {
         self.claimed.clear();
         self.failed.clear();
         self.announced = false;
+        self.covering = false;
+    }
+
+    /// Whether the players are close enough to share traffic (with hysteresis).
+    fn update_cover(&mut self, players: &Players) -> bool {
+        let d = players
+            .peer_pos
+            .map_or(f32::INFINITY, |p| dist3(p, players.my_pos));
+        self.covering = if self.covering { d <= COVER_STOP_M } else { d <= COVER_START_M };
+        self.covering
     }
 
     // ---------------------------------------------------------------- host
@@ -222,6 +239,11 @@ impl TrafficRuntime {
         let Some(peer_pos) = players.peer_pos else {
             return None;
         };
+        if !self.update_cover(players) {
+            // Far apart: nothing of ours exists around them; their game keeps its own traffic.
+            self.tracked.clear();
+            return None;
+        }
         if frame % SCAN_EVERY_FRAMES == 0 {
             let centers = [players.my_pos, peer_pos];
             for _ in 0..PROBES_PER_STEP {
@@ -387,9 +409,14 @@ impl TrafficRuntime {
         let flowing = self
             .last_batch_at
             .is_some_and(|t| now.duration_since(t).as_millis() < BATCHES_STOPPED_MS);
-        if !flowing {
+        let near = self.update_cover(players);
+        if !flowing || !near {
             if !self.mirrors.is_empty() || self.spawning.is_some() {
-                self.events.push("Traffic sync: no batches from the host - our own traffic is back".into());
+                self.events.push(if near {
+                    "Traffic sync: no batches from the host - our own traffic is back".to_string()
+                } else {
+                    "Traffic sync: the host is far away - our own traffic is back".to_string()
+                });
                 self.clear_mirrors(natives, base);
             }
             self.latest.clear();
@@ -417,11 +444,11 @@ impl TrafficRuntime {
             }
         }
 
-        // Got into a copy: it is ours now.
-        if frame.saturating_sub(self.using_check_frame) >= 10 {
+        // Getting into a copy (entering counts, so it stops driving off): it is ours now.
+        if frame.saturating_sub(self.using_check_frame) >= 5 {
             self.using_check_frame = frame;
-            if natives.is_ped_in_any_vehicle(players.me) {
-                let using = natives.get_vehicle_ped_is_using(players.me);
+            let using = natives.get_vehicle_ped_is_using(players.me);
+            if using.is_valid() {
                 let took = self
                     .mirrors
                     .iter()
@@ -475,7 +502,7 @@ impl TrafficRuntime {
                 SpawnOutcome::Failed(err) => {
                     self.spawning = None;
                     let model = match what {
-                        Spawning::Body(id) => self.latest.get(&id).map(|(e, _)| e.model_key),
+                        Spawning::Body(id, _) => self.latest.get(&id).map(|(e, _)| e.model_key),
                         Spawning::Driver(id) => {
                             if let Some(m) = self.mirrors.get_mut(&id) {
                                 m.driver_failed = true;
@@ -533,16 +560,16 @@ impl TrafficRuntime {
             let kind = if e.flags & TRAFFIC_PED != 0 { SpawnKind::Ped } else { SpawnKind::Vehicle };
             self.spawner
                 .start(natives, kind, e.model_key, 0, Vec3::from_arr(e.pos), e.heading);
-            self.spawning = Some(Spawning::Body(id));
+            self.spawning = Some(Spawning::Body(id, kind == SpawnKind::Ped));
         }
     }
 
     fn on_spawned(&mut self, natives: &NativeTable, what: Spawning, ent: Entity, players: &Players) {
         match what {
-            Spawning::Body(id) => {
+            Spawning::Body(id, was_ped) => {
                 let Some((e, _)) = self.latest.get(&id).copied() else {
                     // The host stopped sending it while it loaded.
-                    delete_entity(natives, ent, self.kind_of_entry_ped(id));
+                    delete_entity(natives, ent, was_ped);
                     return;
                 };
                 let ped = e.flags & TRAFFIC_PED != 0;
@@ -562,7 +589,6 @@ impl TrafficRuntime {
                         driver: Entity::NONE,
                         driver_model: if ped { 0 } else { e.driver_model },
                         driver_failed: false,
-                        model: e.model_key,
                         dead_applied: false,
                         locally_dead: false,
                         next_walk_frame: 0,
@@ -585,12 +611,6 @@ impl TrafficRuntime {
                 m.driver = ent;
             }
         }
-    }
-
-    fn kind_of_entry_ped(&self, _id: u16) -> bool {
-        // Unknown once the entry is gone; deleting as a ped is safe for both
-        // (DELETE_PED on a vehicle handle does nothing), so try the vehicle path too.
-        false
     }
 
     fn clear_mirrors(&mut self, natives: &NativeTable, base: usize) {
@@ -644,9 +664,6 @@ fn delete_entity(natives: &NativeTable, ent: Entity, ped: bool) {
         natives.delete_ped(ent);
     } else {
         natives.delete_vehicle(ent);
-        if natives.does_entity_exist(ent) {
-            natives.delete_ped(ent);
-        }
     }
 }
 
