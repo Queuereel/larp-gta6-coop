@@ -27,7 +27,6 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use image::GenericImageView;
 
 // ============================================================================
 // CONSTANTS & CONFIGURATION
@@ -38,20 +37,47 @@ const LAUNCHER_VERSION: &str = "4.2.0";
 const UPDATE_REPO: &str = "marcuslennander-svg/larp-gta6-coop";
 const GITHUB_API: &str = "https://api.github.com/repos/marcuslennander-svg/larp-gta6-coop/releases/latest";
 
-const GTA6_COLOR_BG: Color32 = Color32::from_rgb(0x10, 0x12, 0x1A);
-const GTA6_COLOR_CARD: Color32 = Color32::from_rgb(0x1A, 0x1D, 0x2B);
-const GTA6_COLOR_HEADER: Color32 = Color32::from_rgb(0xBE, 0x24, 0x80);
-const GTA6_COLOR_CYAN: Color32 = Color32::from_rgb(0x00, 0xB2, 0xD6);
-const GTA6_COLOR_GREEN: Color32 = Color32::from_rgb(0x2A, 0xA8, 0x66);
-const GTA6_COLOR_AMBER: Color32 = Color32::from_rgb(0xF5, 0xBC, 0x42);
-const GTA6_COLOR_RED: Color32 = Color32::from_rgb(0xE0, 0x56, 0x62);
-const GTA6_COLOR_BTN: Color32 = Color32::from_rgb(0x2C, 0x32, 0x48);
-const GTA6_COLOR_BTN_HOVER: Color32 = Color32::from_rgb(0x20, 0x5C, 0x76);
-const GTA6_COLOR_INPUT: Color32 = Color32::from_rgb(0x13, 0x16, 0x21);
-const GTA6_COLOR_TEXT: Color32 = Color32::from_rgb(0xEE, 0xF2, 0xFA);
-const GTA6_COLOR_MUTED: Color32 = Color32::from_rgb(0x9C, 0xA6, 0xBE);
-const GTA6_COLOR_SUCCESS: Color32 = Color32::from_rgb(0x58, 0xEC, 0x98);
-const GTA6_COLOR_WARNING: Color32 = Color32::from_rgb(0xFF, 0xB8, 0x3A);
+// ============================================================================
+// GTA VI CO-OP LAUNCHER - NEW COLOR PALETTE
+// ============================================================================
+
+// Primary Palette
+const COLOR_DEEP_ROYAL_PURPLE: Color32 = Color32::from_rgb(0x5A, 0x13, 0x7E);  // #5A137E
+const COLOR_VIBRANT_PURPLE: Color32 = Color32::from_rgb(0x7A, 0x24, 0x96);      // #7A2496
+const COLOR_ACID_GOLD: Color32 = Color32::from_rgb(0xD8, 0xCF, 0x2D);           // #D8CF2D
+const COLOR_SHADED_OLIVE_GOLD: Color32 = Color32::from_rgb(0xA8, 0x9E, 0x22);   // #A89E22
+const COLOR_BRONZE_BROWN: Color32 = Color32::from_rgb(0x8B, 0x5B, 0x3B);        // #8B5B3B
+
+// Background Gradient Colors
+const COLOR_BRIGHT_LEMON: Color32 = Color32::from_rgb(0xF2, 0xE2, 0x05);        // #F2E205 - Top-Left
+const COLOR_DUSTY_MAUVE_TAN: Color32 = Color32::from_rgb(0xB6, 0x8B, 0x78);     // #B68B78 - Middle
+const COLOR_ORCHID_PURPLE: Color32 = Color32::from_rgb(0x7E, 0x2C, 0x96);       // #7E2C96 - Bottom-Right
+
+// Accents & Typography
+const COLOR_INK_BLACK: Color32 = Color32::from_rgb(0x14, 0x12, 0x15);           // #141215 - Logo, text
+const COLOR_OFF_WHITE: Color32 = Color32::from_rgb(0xF5, 0xF2, 0xF7);           // #F5F2F7 - Highlights, text
+
+// Semantic UI Colors (mapped from palette)
+const COLOR_BG: Color32 = COLOR_INK_BLACK;                                    // Main background
+const COLOR_CARD: Color32 = Color32::from_rgb(0x1E, 0x1C, 0x22);              // Dark card bg
+const COLOR_HEADER: Color32 = COLOR_DEEP_ROYAL_PURPLE;                        // Header bar
+const COLOR_ACCENT_PRIMARY: Color32 = COLOR_ACID_GOLD;                        // Primary accent (gold)
+const COLOR_ACCENT_SECONDARY: Color32 = COLOR_VIBRANT_PURPLE;                 // Secondary accent
+const COLOR_ACCENT_TERTIARY: Color32 = COLOR_BRONZE_BROWN;                    // Tertiary accent
+const COLOR_SUCCESS: Color32 = COLOR_SHADED_OLIVE_GOLD;                       // Success/positive
+const COLOR_WARNING: Color32 = COLOR_BRIGHT_LEMON;                            // Warning/caution
+const COLOR_ERROR: Color32 = Color32::from_rgb(0xC0, 0x39, 0x2B);             // Error/red
+const COLOR_BTN: Color32 = Color32::from_rgb(0x2D, 0x1B, 0x3A);               // Button bg
+const COLOR_BTN_HOVER: Color32 = COLOR_VIBRANT_PURPLE;                        // Button hover
+const COLOR_BTN_ACTIVE: Color32 = COLOR_DEEP_ROYAL_PURPLE;                    // Button active
+const COLOR_INPUT: Color32 = Color32::from_rgb(0x1A, 0x18, 0x1F);             // Input bg
+const COLOR_TEXT: Color32 = COLOR_OFF_WHITE;                                  // Main text
+const COLOR_TEXT_MUTED: Color32 = COLOR_DUSTY_MAUVE_TAN;                      // Muted text
+const COLOR_TEXT_DIM: Color32 = Color32::from_rgb(0x8A, 0x7A, 0x8F);          // Dim text
+const COLOR_BORDER: Color32 = Color32::from_rgb(0x3A, 0x2A, 0x4A);            // Borders
+const COLOR_GRADIENT_TOP: Color32 = COLOR_BRIGHT_LEMON;                       // Gradient top
+const COLOR_GRADIENT_MID: Color32 = COLOR_DUSTY_MAUVE_TAN;                    // Gradient middle
+const COLOR_GRADIENT_BOTTOM: Color32 = COLOR_ORCHID_PURPLE;                   // Gradient bottom
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AppConfig {
@@ -399,7 +425,7 @@ impl LauncherApp {
 
             current_tab: Tab::Play,
             status_message: "Ready".into(),
-            status_color: GTA6_COLOR_CYAN,
+            status_color: COLOR_ACCENT_PRIMARY,
             log_messages: vec![],
 
             gpu_name: "Detecting...".into(),
@@ -713,7 +739,7 @@ impl LauncherApp {
             for tab in [Tab::Play, Tab::Settings, Tab::Live, Tab::Install, Tab::Updates] {
                 let selected = self.current_tab == tab;
                 let btn = Button::new(RichText::new(tab.label()).size(14.0).strong())
-                    .fill(if selected { GTA6_COLOR_HEADER } else { GTA6_COLOR_BTN })
+                    .fill(if selected { COLOR_HEADER } else { COLOR_BTN })
                     .stroke(Stroke::NONE)
                     .min_size(Vec2::new(110.0, 36.0))
                     .rounding(Rounding::same(6.0));
@@ -728,7 +754,7 @@ impl LauncherApp {
 
     fn render_header(&mut self, ui: &mut egui::Ui) {
         Frame::none()
-            .fill(GTA6_COLOR_HEADER)
+            .fill(COLOR_HEADER)
             .inner_margin(Margin::symmetric(16.0, 12.0))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -753,7 +779,7 @@ impl LauncherApp {
 
     fn render_status_bar(&mut self, ui: &mut egui::Ui) {
         Frame::none()
-            .fill(GTA6_COLOR_CARD)
+            .fill(COLOR_CARD)
             .inner_margin(Margin::symmetric(16.0, 6.0))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -762,13 +788,13 @@ impl LauncherApp {
                         if self.update_checking {
                             ui.spinner();
                             ui.add_space(8.0);
-                            ui.label(RichText::new("Checking updates...").size(10.0).color(GTA6_COLOR_AMBER));
+                            ui.label(RichText::new("Checking updates...").size(10.0).color(COLOR_WARNING));
                         } else if let Some(release) = &self.latest_release {
                             let current = Version::parse(LAUNCHER_VERSION).unwrap_or_else(|_| Version::new(0,0,0));
                             let latest = Version::parse(&release.tag_name.trim_start_matches('v')).unwrap_or_else(|_| Version::new(0,0,0));
                             if latest > current {
                                 ui.label(RichText::new(format!("Update: {}", release.tag_name))
-                                    .size(10.0).color(GTA6_COLOR_AMBER).strong());
+                                    .size(10.0).color(COLOR_WARNING).strong());
                             }
                         }
                     });
@@ -778,22 +804,22 @@ impl LauncherApp {
 
     fn log_info(&mut self, msg: &str) {
         let ts = Local::now().format("%H:%M:%S").to_string();
-        self.log_messages.push((format!("[{}] {}", ts, msg), GTA6_COLOR_CYAN));
+        self.log_messages.push((format!("[{}] {}", ts, msg), COLOR_ACCENT_PRIMARY));
     }
 
     fn log_warn(&mut self, msg: &str) {
         let ts = Local::now().format("%H:%M:%S").to_string();
-        self.log_messages.push((format!("[{}] ⚠ {}", ts, msg), GTA6_COLOR_AMBER));
+        self.log_messages.push((format!("[{}] ⚠ {}", ts, msg), COLOR_WARNING));
     }
 
     fn log_error(&mut self, msg: &str) {
         let ts = Local::now().format("%H:%M:%S").to_string();
-        self.log_messages.push((format!("[{}] ✗ {}", ts, msg), GTA6_COLOR_RED));
+        self.log_messages.push((format!("[{}] ✗ {}", ts, msg), COLOR_ERROR));
     }
 
     fn log_success(&mut self, msg: &str) {
         let ts = Local::now().format("%H:%M:%S").to_string();
-        self.log_messages.push((format!("[{}] ✓ {}", ts, msg), GTA6_COLOR_SUCCESS));
+        self.log_messages.push((format!("[{}] ✓ {}", ts, msg), COLOR_SUCCESS));
     }
 
     fn styled_button(&self, text: &str, size: Vec2, fill: Color32) -> Button {
@@ -806,7 +832,7 @@ impl LauncherApp {
 
     fn button_sized(&self, text: &str, size: Vec2) -> Button {
         Button::new(RichText::new(text).size(13.0))
-            .fill(GTA6_COLOR_BTN)
+            .fill(COLOR_BTN)
             .min_size(size)
             .rounding(Rounding::same(6.0))
             .stroke(Stroke::NONE)
@@ -822,13 +848,13 @@ impl LauncherApp {
 
             // Profile & Launch Card
             Frame::none()
-                .fill(GTA6_COLOR_CARD)
+                .fill(COLOR_CARD)
                 .inner_margin(Margin::symmetric(16.0, 14.0))
                 .stroke(Stroke::new(1.0, Color32::from_rgb(0x2A, 0x2E, 0x4A)))
                 .rounding(Rounding::same(10.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("▶ PROFILE & LAUNCH").size(13.0).strong().color(GTA6_COLOR_CYAN));
+                        ui.label(RichText::new("▶ PROFILE & LAUNCH").size(13.0).strong().color(COLOR_ACCENT_PRIMARY));
                     });
                     ui.add_space(8.0);
                     ui.separator();
@@ -853,7 +879,7 @@ impl LauncherApp {
                     ui.add_space(8.0);
 
                     Grid::new("play_options").num_columns(4).spacing([24.0, 12.0]).show(ui, |ui| {
-                        ui.label(RichText::new("Console:").color(GTA6_COLOR_TEXT));
+                        ui.label(RichText::new("Console:").color(COLOR_TEXT));
                         ComboBox::from_id_salt("console_select")
                             .selected_text(if self.config.console == "s" { "Xbox Series S (Low VRAM)" } else { "Xbox Series X" })
                             .show_ui(ui, |ui| {
@@ -862,7 +888,7 @@ impl LauncherApp {
                             });
                         ui.end_row();
 
-                        ui.label(RichText::new("FPS Cap:").color(GTA6_COLOR_TEXT));
+                        ui.label(RichText::new("FPS Cap:").color(COLOR_TEXT));
                         ComboBox::from_id_salt("fps_select")
                             .selected_text(format!("{} fps", self.config.frame_rate))
                             .show_ui(ui, |ui| {
@@ -876,7 +902,7 @@ impl LauncherApp {
                     ui.add_space(16.0);
                     ui.horizontal(|ui| {
                         if ui.add(Button::new(RichText::new("▶ PLAY GAME").size(16.0).strong())
-                            .fill(GTA6_COLOR_GREEN)
+                            .fill(COLOR_ACCENT_PRIMARY)
                             .min_size(Vec2::new(200.0, 56.0))
                             .rounding(Rounding::same(8.0))
                             .stroke(Stroke::NONE)).clicked() {
@@ -907,13 +933,13 @@ impl LauncherApp {
 
             // Quick Actions Card
             Frame::none()
-                .fill(GTA6_COLOR_CARD)
+                .fill(COLOR_CARD)
                 .inner_margin(Margin::symmetric(16.0, 14.0))
                 .stroke(Stroke::new(1.0, Color32::from_rgb(0x2A, 0x2E, 0x4A)))
                 .rounding(Rounding::same(10.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("⚡ QUICK ACTIONS").size(13.0).strong().color(GTA6_COLOR_CYAN));
+                        ui.label(RichText::new("⚡ QUICK ACTIONS").size(13.0).strong().color(COLOR_ACCENT_PRIMARY));
                     });
                     ui.add_space(8.0);
                     ui.separator();
@@ -921,28 +947,28 @@ impl LauncherApp {
 
                     Grid::new("quick_actions").num_columns(4).spacing([16.0, 10.0]).show(ui, |ui| {
                         if ui.add(Button::new(RichText::new("🔥 Allow Firewall").size(13.0))
-                            .fill(GTA6_COLOR_BTN)
+                            .fill(COLOR_BTN)
                             .min_size(Vec2::new(140.0, 32.0))
                             .rounding(Rounding::same(6.0))
                             .stroke(Stroke::NONE)).clicked() {
                             self.run_firewall_allow();
                         }
                         if ui.add(Button::new(RichText::new("🌐 Test UPnP").size(13.0))
-                            .fill(GTA6_COLOR_BTN)
+                            .fill(COLOR_BTN)
                             .min_size(Vec2::new(140.0, 32.0))
                             .rounding(Rounding::same(6.0))
                             .stroke(Stroke::NONE)).clicked() {
                             self.run_upnp_test();
                         }
                         if ui.add(Button::new(RichText::new("📂 Open Logs").size(13.0))
-                            .fill(GTA6_COLOR_BTN)
+                            .fill(COLOR_BTN)
                             .min_size(Vec2::new(140.0, 32.0))
                             .rounding(Rounding::same(6.0))
                             .stroke(Stroke::NONE)).clicked() {
                             self.open_logs_folder();
                         }
                         if ui.add(Button::new(RichText::new("🧹 Clean Folder").size(13.0))
-                            .fill(GTA6_COLOR_BTN)
+                            .fill(COLOR_BTN)
                             .min_size(Vec2::new(140.0, 32.0))
                             .rounding(Rounding::same(6.0))
                             .stroke(Stroke::NONE)).clicked() {
@@ -951,28 +977,28 @@ impl LauncherApp {
                         ui.end_row();
 
                         if ui.add(Button::new(RichText::new("📦 Build Zips").size(13.0))
-                            .fill(GTA6_COLOR_BTN)
+                            .fill(COLOR_BTN)
                             .min_size(Vec2::new(140.0, 32.0))
                             .rounding(Rounding::same(6.0))
                             .stroke(Stroke::NONE)).clicked() {
                             self.build_zips();
                         }
                         if ui.add(Button::new(RichText::new("🤖 Solo Bot").size(13.0))
-                            .fill(GTA6_COLOR_BTN)
+                            .fill(COLOR_BTN)
                             .min_size(Vec2::new(140.0, 32.0))
                             .rounding(Rounding::same(6.0))
                             .stroke(Stroke::NONE)).clicked() {
                             self.run_solo_bot();
                         }
                         if ui.add(Button::new(RichText::new("📋 Copy Invite").size(13.0))
-                            .fill(GTA6_COLOR_BTN)
+                            .fill(COLOR_BTN)
                             .min_size(Vec2::new(140.0, 32.0))
                             .rounding(Rounding::same(6.0))
                             .stroke(Stroke::NONE)).clicked() {
                             self.copy_invite();
                         }
                         if ui.add(Button::new(RichText::new("📥 Paste Invite").size(13.0))
-                            .fill(GTA6_COLOR_BTN)
+                            .fill(COLOR_BTN)
                             .min_size(Vec2::new(140.0, 32.0))
                             .rounding(Rounding::same(6.0))
                             .stroke(Stroke::NONE)).clicked() {
@@ -989,27 +1015,27 @@ impl LauncherApp {
 
             // Player Identity Card
             Frame::none()
-                .fill(GTA6_COLOR_CARD)
+                .fill(COLOR_CARD)
                 .inner_margin(Margin::symmetric(16.0, 14.0))
                 .stroke(Stroke::new(1.0, Color32::from_rgb(0x2A, 0x2E, 0x4A)))
                 .rounding(Rounding::same(10.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("👤 PLAYER IDENTITY & CO-OP SETTINGS").size(13.0).strong().color(GTA6_COLOR_CYAN));
+                        ui.label(RichText::new("👤 PLAYER IDENTITY & CO-OP SETTINGS").size(13.0).strong().color(COLOR_ACCENT_PRIMARY));
                     });
                     ui.add_space(8.0);
                     ui.separator();
                     ui.add_space(10.0);
 
                     Grid::new("identity_grid").num_columns(2).spacing([16.0, 14.0]).show(ui, |ui| {
-                        ui.label(RichText::new("Player Name:").color(GTA6_COLOR_TEXT));
+                        ui.label(RichText::new("Player Name:").color(COLOR_TEXT));
                         ui.add(TextEdit::singleline(&mut self.config.player_name)
                             .font(egui::FontId::proportional(14.0))
                             .desired_width(240.0)
                             .margin(egui::vec2(8.0, 6.0)));
                         ui.end_row();
 
-                        ui.label(RichText::new("Role:").color(GTA6_COLOR_TEXT));
+                        ui.label(RichText::new("Role:").color(COLOR_TEXT));
                         ComboBox::from_id_salt("role_select")
                             .selected_text(if self.config.role == "join" { "Join" } else { "Host" })
                             .show_ui(ui, |ui| {
@@ -1018,11 +1044,11 @@ impl LauncherApp {
                             });
                         ui.end_row();
 
-                        ui.label(RichText::new("Host IP:Port:").color(GTA6_COLOR_TEXT));
+                        ui.label(RichText::new("Host IP:Port:").color(COLOR_TEXT));
                         ui.add(TextEdit::singleline(&mut self.config.host).desired_width(240.0).margin(egui::vec2(8.0, 6.0)));
                         ui.end_row();
 
-                        ui.label(RichText::new("Token:").color(GTA6_COLOR_TEXT));
+                        ui.label(RichText::new("Token:").color(COLOR_TEXT));
                         ui.add(TextEdit::singleline(&mut self.config.token).desired_width(240.0).margin(egui::vec2(8.0, 6.0)));
                         ui.end_row();
                     });
@@ -1032,17 +1058,17 @@ impl LauncherApp {
                     ui.add_space(8.0);
 
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut self.config.upnp, RichText::new("UPnP Auto Port-Forward").color(GTA6_COLOR_TEXT));
+                        ui.checkbox(&mut self.config.upnp, RichText::new("UPnP Auto Port-Forward").color(COLOR_TEXT));
                         ui.add_space(24.0);
-                        ui.checkbox(&mut self.config.auto_connect, RichText::new("Auto-Join on Launch").color(GTA6_COLOR_TEXT));
+                        ui.checkbox(&mut self.config.auto_connect, RichText::new("Auto-Join on Launch").color(COLOR_TEXT));
                         ui.add_space(24.0);
-                        ui.checkbox(&mut self.config.show_hud_badge, RichText::new("Name HUD Badge").color(GTA6_COLOR_TEXT));
+                        ui.checkbox(&mut self.config.show_hud_badge, RichText::new("Name HUD Badge").color(COLOR_TEXT));
                     });
 
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         if ui.add(Button::new(RichText::new("💾 Save & Apply Live").size(13.0).strong())
-                            .fill(GTA6_COLOR_CYAN)
+                            .fill(COLOR_ACCENT_PRIMARY)
                             .min_size(Vec2::new(160.0, 32.0))
                             .rounding(Rounding::same(6.0))
                             .stroke(Stroke::NONE)).clicked() {
@@ -1051,7 +1077,7 @@ impl LauncherApp {
                         }
                         ui.add_space(8.0);
                         if ui.add(Button::new(RichText::new("📋 Copy Invite").size(13.0))
-                            .fill(GTA6_COLOR_BTN)
+                            .fill(COLOR_BTN)
                             .min_size(Vec2::new(160.0, 32.0))
                             .rounding(Rounding::same(6.0))
                             .stroke(Stroke::NONE)).clicked() {
@@ -1059,7 +1085,7 @@ impl LauncherApp {
                         }
                         ui.add_space(8.0);
                         if ui.add(Button::new(RichText::new("📥 Paste Invite & Join").size(13.0))
-                            .fill(GTA6_COLOR_BTN)
+                            .fill(COLOR_BTN)
                             .min_size(Vec2::new(160.0, 32.0))
                             .rounding(Rounding::same(6.0))
                             .stroke(Stroke::NONE)).clicked() {
@@ -1068,7 +1094,7 @@ impl LauncherApp {
                         ui.add_space(8.0);
                         let btn_text = if self.config.role == "join" { "📥 Use Host Save" } else { "🔄 Reset Co-op Save" };
                         if ui.add(Button::new(RichText::new(btn_text).size(13.0))
-                            .fill(GTA6_COLOR_BTN)
+                            .fill(COLOR_BTN)
                             .min_size(Vec2::new(160.0, 32.0))
                             .rounding(Rounding::same(6.0))
                             .stroke(Stroke::NONE)).clicked() {
@@ -1085,20 +1111,20 @@ impl LauncherApp {
 
             // Game Options Card
             Frame::none()
-                .fill(GTA6_COLOR_CARD)
+                .fill(COLOR_CARD)
                 .inner_margin(Margin::symmetric(16.0, 14.0))
                 .stroke(Stroke::new(1.0, Color32::from_rgb(0x2A, 0x2E, 0x4A)))
                 .rounding(Rounding::same(10.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("🎮 GAME OPTIONS (options.ini)").size(13.0).strong().color(GTA6_COLOR_CYAN));
+                        ui.label(RichText::new("🎮 GAME OPTIONS (options.ini)").size(13.0).strong().color(COLOR_ACCENT_PRIMARY));
                     });
                     ui.add_space(8.0);
                     ui.separator();
                     ui.add_space(10.0);
 
                     Grid::new("game_opts").num_columns(2).spacing([16.0, 12.0]).show(ui, |ui| {
-                        ui.label(RichText::new("FPS Cap:").color(GTA6_COLOR_TEXT));
+                        ui.label(RichText::new("FPS Cap:").color(COLOR_TEXT));
                         ComboBox::from_id_salt("fps_settings")
                             .selected_text(format!("{} fps", self.config.frame_rate))
                             .show_ui(ui, |ui| {
@@ -1108,15 +1134,15 @@ impl LauncherApp {
                             });
                         ui.end_row();
 
-                        ui.label(RichText::new("Stream Budget:").color(GTA6_COLOR_TEXT));
+                        ui.label(RichText::new("Stream Budget:").color(COLOR_TEXT));
                         ui.add(TextEdit::singleline(&mut self.config.stream_budget).desired_width(240.0).margin(egui::vec2(8.0, 6.0)));
                         ui.end_row();
 
-                        ui.label(RichText::new("Wave Lanes:").color(GTA6_COLOR_TEXT));
+                        ui.label(RichText::new("Wave Lanes:").color(COLOR_TEXT));
                         ui.add(TextEdit::singleline(&mut self.config.wave_lanes).desired_width(240.0).margin(egui::vec2(8.0, 6.0)));
                         ui.end_row();
 
-                        ui.label(RichText::new("Darner Mouse:").color(GTA6_COLOR_TEXT));
+                        ui.label(RichText::new("Darner Mouse:").color(COLOR_TEXT));
                         ComboBox::from_id_salt("darner")
                             .selected_text(if self.config.darner_mouse == "on" { "On" } else { "Off" })
                             .show_ui(ui, |ui| {
@@ -1125,11 +1151,11 @@ impl LauncherApp {
                             });
                         ui.end_row();
 
-                        ui.label(RichText::new("FSR FG Version:").color(GTA6_COLOR_TEXT));
+                        ui.label(RichText::new("FSR FG Version:").color(COLOR_TEXT));
                         ui.add(TextEdit::singleline(&mut self.config.fsr_fg_version).desired_width(240.0).margin(egui::vec2(8.0, 6.0)));
                         ui.end_row();
 
-                        ui.label(RichText::new("GPU Debug:").color(GTA6_COLOR_TEXT));
+                        ui.label(RichText::new("GPU Debug:").color(COLOR_TEXT));
                         ComboBox::from_id_salt("gpu_debug")
                             .selected_text(if self.config.gpu_debug == "on" { "On" } else { "Off" })
                             .show_ui(ui, |ui| {
@@ -1138,7 +1164,7 @@ impl LauncherApp {
                             });
                         ui.end_row();
 
-                        ui.label(RichText::new("Heap First Lane:").color(GTA6_COLOR_TEXT));
+                        ui.label(RichText::new("Heap First Lane:").color(COLOR_TEXT));
                         ui.add(TextEdit::singleline(&mut self.config.heap_first_lane).desired_width(240.0).margin(egui::vec2(8.0, 6.0)));
                         ui.end_row();
                     });
@@ -1154,13 +1180,13 @@ impl LauncherApp {
 
             // Live Connection Status Card
             Frame::none()
-                .fill(GTA6_COLOR_CARD)
+                .fill(COLOR_CARD)
                 .inner_margin(Margin::symmetric(16.0, 14.0))
                 .stroke(Stroke::new(1.0, Color32::from_rgb(0x2A, 0x2E, 0x4A)))
                 .rounding(Rounding::same(10.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("📡 LIVE MULTIPLAYER COMPANION").size(13.0).strong().color(GTA6_COLOR_CYAN));
+                        ui.label(RichText::new("📡 LIVE MULTIPLAYER COMPANION").size(13.0).strong().color(COLOR_ACCENT_PRIMARY));
                     });
                     ui.add_space(8.0);
                     ui.separator();
@@ -1171,15 +1197,15 @@ impl LauncherApp {
                             Frame::none().fill(Color32::from_rgb(0x15, 0x2A, 0x1E)).inner_margin(12.0).show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.add_space(4.0);
-                                    ui.label(RichText::new("●").size(16.0).color(GTA6_COLOR_SUCCESS));
+                                    ui.label(RichText::new("●").size(16.0).color(COLOR_SUCCESS));
                                     ui.add_space(8.0);
                                     ui.vertical(|ui| {
                                         ui.label(RichText::new(format!("{} ↔ {}", st.player_name, st.peer_name))
-                                            .size(15.0).strong().color(GTA6_COLOR_TEXT));
+                                            .size(15.0).strong().color(COLOR_TEXT));
                                         let rtt = st.rtt_ms.map(|r| format!("{} ms", r)).unwrap_or("...".into());
                                         let net = st.net.as_ref().map(|n| format!(" | jitter {:.1} ms, delay {} ms, guessed {:.1}%", n.jitter_ms, n.delay_ms, n.ext_pct)).unwrap_or("".into());
                                         ui.label(RichText::new(format!("RTT: {} | P2: {} {}", rtt, if st.p2_ped_spawned { "In-World" } else { "Spawning" }, net))
-                                            .size(11.0).color(GTA6_COLOR_MUTED));
+                                            .size(11.0).color(COLOR_TEXT_MUTED));
                                     });
                                 });
                             });
@@ -1187,7 +1213,7 @@ impl LauncherApp {
                             ui.add_space(12.0);
                             ui.horizontal(|ui| {
                                 if ui.add(Button::new(RichText::new("📴 Disconnect Live").size(13.0))
-                                    .fill(GTA6_COLOR_RED)
+                                    .fill(COLOR_ERROR)
                                     .min_size(Vec2::new(150.0, 36.0))
                                     .rounding(Rounding::same(6.0))
                                     .stroke(Stroke::NONE)).clicked() {
@@ -1195,7 +1221,7 @@ impl LauncherApp {
                                 }
                                 ui.add_space(8.0);
                                 if ui.add(Button::new(RichText::new(format!("📍 TP to {}", st.peer_name)).size(13.0))
-                                    .fill(GTA6_COLOR_CYAN)
+                                    .fill(COLOR_ACCENT_PRIMARY)
                                     .min_size(Vec2::new(150.0, 36.0))
                                     .rounding(Rounding::same(6.0))
                                     .stroke(Stroke::NONE)).clicked() {
@@ -1203,7 +1229,7 @@ impl LauncherApp {
                                 }
                                 ui.add_space(8.0);
                                 if ui.add(Button::new(RichText::new("💰 Send $1,000").size(13.0))
-                                    .fill(GTA6_COLOR_GREEN)
+                                    .fill(COLOR_ACCENT_PRIMARY)
                                     .min_size(Vec2::new(150.0, 36.0))
                                     .rounding(Rounding::same(6.0))
                                     .stroke(Stroke::NONE)).clicked() {
@@ -1211,7 +1237,7 @@ impl LauncherApp {
                                 }
                                 ui.add_space(8.0);
                                 if ui.add(Button::new(RichText::new("☰ Toggle F5 Menu").size(13.0))
-                                    .fill(GTA6_COLOR_AMBER)
+                                    .fill(COLOR_WARNING)
                                     .min_size(Vec2::new(150.0, 36.0))
                                     .rounding(Rounding::same(6.0))
                                     .stroke(Stroke::NONE)).clicked() {
@@ -1219,7 +1245,7 @@ impl LauncherApp {
                                 }
                                 ui.add_space(8.0);
                                 if st.role == "host" && ui.add(Button::new(RichText::new("💾 Save P2 on Host").size(13.0))
-                                    .fill(GTA6_COLOR_GREEN)
+                                    .fill(COLOR_ACCENT_PRIMARY)
                                     .min_size(Vec2::new(150.0, 36.0))
                                     .rounding(Rounding::same(6.0))
                                     .stroke(Stroke::NONE)).clicked() {
@@ -1230,25 +1256,25 @@ impl LauncherApp {
                             Frame::none().fill(Color32::from_rgb(0x2A, 0x20, 0x10)).inner_margin(12.0).show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.add_space(4.0);
-                                    ui.label(RichText::new("◐").size(16.0).color(GTA6_COLOR_AMBER));
+                                    ui.label(RichText::new("◐").size(16.0).color(COLOR_WARNING));
                                     ui.add_space(8.0);
                                     ui.vertical(|ui| {
                                         ui.label(RichText::new(format!("{} ({})", st.role.to_uppercase(), st.player_name))
-                                            .size(15.0).strong().color(GTA6_COLOR_TEXT));
+                                            .size(15.0).strong().color(COLOR_TEXT));
                                         let extra = if st.role == "host" {
                                             st.upnp_external.clone().unwrap_or_else(|| format!("UDP {}", st.listen_port))
                                         } else {
                                             format!("Target: {}", st.host_addr)
                                         };
                                         ui.label(RichText::new(format!("Waiting for Player 2... | {}", extra))
-                                            .size(11.0).color(GTA6_COLOR_MUTED));
+                                            .size(11.0).color(COLOR_TEXT_MUTED));
                                     });
                                 });
                             });
 
                             ui.add_space(12.0);
                             if ui.add(Button::new(RichText::new(if st.role == "host" { "📴 Stop Hosting" } else { "📴 Disconnect" }).size(13.0))
-                                .fill(GTA6_COLOR_RED)
+                                .fill(COLOR_ERROR)
                                 .min_size(Vec2::new(180.0, 36.0))
                                 .rounding(Rounding::same(6.0))
                                 .stroke(Stroke::NONE)).clicked() {
@@ -1258,12 +1284,12 @@ impl LauncherApp {
                             Frame::none().fill(Color32::from_rgb(0x2A, 0x10, 0x10)).inner_margin(12.0).show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.add_space(4.0);
-                                    ui.label(RichText::new("○").size(16.0).color(GTA6_COLOR_RED));
+                                    ui.label(RichText::new("○").size(16.0).color(COLOR_ERROR));
                                     ui.add_space(8.0);
                                     ui.vertical(|ui| {
                                         ui.label(RichText::new(format!("OFFLINE — You: {}", st.player_name))
-                                            .size(15.0).strong().color(GTA6_COLOR_TEXT));
-                                        ui.label(RichText::new("Launch Online Co-op to connect").size(11.0).color(GTA6_COLOR_MUTED));
+                                            .size(15.0).strong().color(COLOR_TEXT));
+                                        ui.label(RichText::new("Launch Online Co-op to connect").size(11.0).color(COLOR_TEXT_MUTED));
                                     });
                                 });
                             });
@@ -1271,7 +1297,7 @@ impl LauncherApp {
                             ui.add_space(12.0);
                             let btn_text = if st.role == "host" { "🌐 Start Hosting Live" } else { "🔗 Connect Live" };
                             if ui.add(Button::new(RichText::new(btn_text).size(13.0))
-                                .fill(GTA6_COLOR_CYAN)
+                                .fill(COLOR_ACCENT_PRIMARY)
                                 .min_size(Vec2::new(240.0, 44.0))
                                 .rounding(Rounding::same(6.0))
                                 .stroke(Stroke::NONE)).clicked() {
@@ -1283,7 +1309,7 @@ impl LauncherApp {
                         ui.add_space(16.0);
                         ui.separator();
                         ui.add_space(8.0);
-                        ui.label(RichText::new("PLAYER STATS").size(12.0).strong().color(GTA6_COLOR_CYAN));
+                        ui.label(RichText::new("PLAYER STATS").size(12.0).strong().color(COLOR_ACCENT_PRIMARY));
                         ui.add_space(8.0);
 
                         TableBuilder::new(ui)
@@ -1315,16 +1341,16 @@ impl LauncherApp {
                                 }
                             });
                     } else {
-                        Frame::none().fill(GTA6_COLOR_CARD).inner_margin(16.0).show(ui, |ui| {
+                        Frame::none().fill(COLOR_CARD).inner_margin(16.0).show(ui, |ui| {
                             ui.vertical_centered(|ui| {
                                 ui.add_space(24.0);
-                                ui.label(RichText::new("🎮 GAME NOT RUNNING").size(20.0).strong().color(GTA6_COLOR_MUTED));
+                                ui.label(RichText::new("🎮 GAME NOT RUNNING").size(20.0).strong().color(COLOR_TEXT_MUTED));
                                 ui.add_space(8.0);
-                                ui.label(RichText::new("Launch Online Co-op from the Play tab to see live telemetry, ping, and controls.").color(GTA6_COLOR_MUTED));
+                                ui.label(RichText::new("Launch Online Co-op from the Play tab to see live telemetry, ping, and controls.").color(COLOR_TEXT_MUTED));
                                 ui.add_space(16.0);
                                 let btn_text = if self.config.role == "host" { "🌐 Start Hosting Live" } else { "🔗 Connect Live" };
                                 if ui.add(Button::new(RichText::new(btn_text).size(13.0))
-                                    .fill(GTA6_COLOR_CYAN)
+                                    .fill(COLOR_ACCENT_PRIMARY)
                                     .min_size(Vec2::new(240.0, 44.0))
                                     .rounding(Rounding::same(6.0))
                                     .stroke(Stroke::NONE)).clicked() {
@@ -1340,13 +1366,13 @@ impl LauncherApp {
 
             // Live Controls Card
             Frame::none()
-                .fill(GTA6_COLOR_CARD)
+                .fill(COLOR_CARD)
                 .inner_margin(Margin::symmetric(16.0, 14.0))
                 .stroke(Stroke::new(1.0, Color32::from_rgb(0x2A, 0x2E, 0x4A)))
                 .rounding(Rounding::same(10.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("🎮 LIVE CONTROLS").size(13.0).strong().color(GTA6_COLOR_CYAN));
+                        ui.label(RichText::new("🎮 LIVE CONTROLS").size(13.0).strong().color(COLOR_ACCENT_PRIMARY));
                     });
                     ui.add_space(8.0);
                     ui.separator();
@@ -1354,7 +1380,7 @@ impl LauncherApp {
 
                     ui.horizontal(|ui| {
                         if ui.add(Button::new(RichText::new("🔄 Resync P2").size(13.0))
-                            .fill(GTA6_COLOR_CYAN)
+                            .fill(COLOR_ACCENT_PRIMARY)
                             .min_size(Vec2::new(160.0, 36.0))
                             .rounding(Rounding::same(6.0))
                             .stroke(Stroke::NONE)).clicked() {
@@ -1362,7 +1388,7 @@ impl LauncherApp {
                         }
                         ui.add_space(8.0);
                         if ui.add(Button::new(RichText::new("☰ Toggle F5 Menu").size(13.0))
-                            .fill(GTA6_COLOR_AMBER)
+                            .fill(COLOR_WARNING)
                             .min_size(Vec2::new(160.0, 36.0))
                             .rounding(Rounding::same(6.0))
                             .stroke(Stroke::NONE)).clicked() {
@@ -1370,7 +1396,7 @@ impl LauncherApp {
                         }
                         ui.add_space(8.0);
                         if ui.add(Button::new(RichText::new("📋 Copy Invite").size(13.0))
-                            .fill(GTA6_COLOR_GREEN)
+                            .fill(COLOR_ACCENT_PRIMARY)
                             .min_size(Vec2::new(160.0, 36.0))
                             .rounding(Rounding::same(6.0))
                             .stroke(Stroke::NONE)).clicked() {
@@ -1378,7 +1404,7 @@ impl LauncherApp {
                         }
                         ui.add_space(8.0);
                         if ui.add(Button::new(RichText::new("📋 Log Status (F8)").size(13.0))
-                            .fill(GTA6_COLOR_BTN)
+                            .fill(COLOR_BTN)
                             .min_size(Vec2::new(160.0, 36.0))
                             .rounding(Rounding::same(6.0))
                             .stroke(Stroke::NONE)).clicked() {
@@ -1395,20 +1421,20 @@ impl LauncherApp {
 
             // Scarlett EXE Card
             Frame::none()
-                .fill(GTA6_COLOR_CARD)
+                .fill(COLOR_CARD)
                 .inner_margin(Margin::symmetric(16.0, 14.0))
                 .stroke(Stroke::new(1.0, Color32::from_rgb(0x2A, 0x2E, 0x4A)))
                 .rounding(Rounding::same(10.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("🎮 SCARLETT EXE (game_scarlett_master.exe)").size(13.0).strong().color(GTA6_COLOR_CYAN));
+                        ui.label(RichText::new("🎮 SCARLETT EXE (game_scarlett_master.exe)").size(13.0).strong().color(COLOR_ACCENT_PRIMARY));
                     });
                     ui.add_space(8.0);
                     ui.separator();
                     ui.add_space(10.0);
 
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Path:").color(GTA6_COLOR_TEXT));
+                        ui.label(RichText::new("Path:").color(COLOR_TEXT));
                         let path_text = self.scarlett_exe.as_ref()
                             .map(|p| p.to_string_lossy().to_string())
                             .unwrap_or_else(|| "(Not set — click Auto-Find or Browse)".into());
@@ -1421,7 +1447,7 @@ impl LauncherApp {
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         if ui.add(Button::new(RichText::new("🔍 Auto-Find EXE").size(13.0))
-                            .fill(GTA6_COLOR_CYAN)
+                            .fill(COLOR_ACCENT_PRIMARY)
                             .min_size(Vec2::new(140.0, 36.0))
                             .rounding(Rounding::same(6.0))
                             .stroke(Stroke::NONE)).clicked() {
@@ -1429,7 +1455,7 @@ impl LauncherApp {
                         }
                         ui.add_space(8.0);
                         if ui.add(Button::new(RichText::new("📁 Browse EXE...").size(13.0))
-                            .fill(GTA6_COLOR_BTN)
+                            .fill(COLOR_BTN)
                             .min_size(Vec2::new(140.0, 36.0))
                             .rounding(Rounding::same(6.0))
                             .stroke(Stroke::NONE)).clicked() {
@@ -1437,7 +1463,7 @@ impl LauncherApp {
                         }
                         ui.add_space(8.0);
                         if ui.add(Button::new(RichText::new("✅ Verify Hash").size(13.0))
-                            .fill(GTA6_COLOR_GREEN)
+                            .fill(COLOR_ACCENT_PRIMARY)
                             .min_size(Vec2::new(140.0, 36.0))
                             .rounding(Rounding::same(6.0))
                             .stroke(Stroke::NONE)).clicked() {
@@ -1447,7 +1473,7 @@ impl LauncherApp {
 
                     if self.scarlett_exe.is_some() {
                         ui.add_space(8.0);
-                        ui.label(RichText::new("✅ Verified: Xbox Series v1.0.2.1").color(GTA6_COLOR_SUCCESS));
+                        ui.label(RichText::new("✅ Verified: Xbox Series v1.0.2.1").color(COLOR_SUCCESS));
                     }
                 });
 
@@ -1455,20 +1481,20 @@ impl LauncherApp {
 
             // larp Channel Card
             Frame::none()
-                .fill(GTA6_COLOR_CARD)
+                .fill(COLOR_CARD)
                 .inner_margin(Margin::symmetric(16.0, 14.0))
                 .stroke(Stroke::new(1.0, Color32::from_rgb(0x2A, 0x2E, 0x4A)))
                 .rounding(Rounding::same(10.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("⬇ LARP CHANNEL & AUTO-INSTALL").size(13.0).strong().color(GTA6_COLOR_CYAN));
+                        ui.label(RichText::new("⬇ LARP CHANNEL & AUTO-INSTALL").size(13.0).strong().color(COLOR_ACCENT_PRIMARY));
                     });
                     ui.add_space(8.0);
                     ui.separator();
                     ui.add_space(10.0);
 
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Channel:").color(GTA6_COLOR_TEXT));
+                        ui.label(RichText::new("Channel:").color(COLOR_TEXT));
                         let selected_text = match self.config.larp_channel.as_str() {
                             "auto" => format!("Auto-Detect GPU ({})", self.gpu_vendor),
                             "nvidia" => "NVIDIA — Official gamingwithhomie/larp".to_string(),
@@ -1489,7 +1515,7 @@ impl LauncherApp {
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         if ui.add(Button::new(RichText::new("⬇ FIX & INSTALL EVERYTHING (1-Click)").size(13.0).strong())
-                            .fill(GTA6_COLOR_CYAN)
+                            .fill(COLOR_ACCENT_PRIMARY)
                             .min_size(Vec2::new(280.0, 40.0))
                             .rounding(Rounding::same(6.0))
                             .stroke(Stroke::NONE)).clicked() {
@@ -1497,7 +1523,7 @@ impl LauncherApp {
                         }
                         ui.add_space(8.0);
                         if ui.add(Button::new(RichText::new("⬇ Update larp (GitHub)").size(13.0))
-                            .fill(GTA6_COLOR_BTN)
+                            .fill(COLOR_BTN)
                             .min_size(Vec2::new(160.0, 40.0))
                             .rounding(Rounding::same(6.0))
                             .stroke(Stroke::NONE)).clicked() {
@@ -1510,20 +1536,20 @@ impl LauncherApp {
 
             // Mod Pack Card
             Frame::none()
-                .fill(GTA6_COLOR_CARD)
+                .fill(COLOR_CARD)
                 .inner_margin(Margin::symmetric(16.0, 14.0))
                 .stroke(Stroke::new(1.0, Color32::from_rgb(0x2A, 0x2E, 0x4A)))
                 .rounding(Rounding::same(10.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("📦 CO-OP MOD PACK (Google Drive)").size(13.0).strong().color(GTA6_COLOR_CYAN));
+                        ui.label(RichText::new("📦 CO-OP MOD PACK (Google Drive)").size(13.0).strong().color(COLOR_ACCENT_PRIMARY));
                     });
                     ui.add_space(8.0);
                     ui.separator();
                     ui.add_space(10.0);
 
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("Drive URL / File ID:").color(GTA6_COLOR_TEXT));
+                        ui.label(RichText::new("Drive URL / File ID:").color(COLOR_TEXT));
                         ui.add(TextEdit::singleline(&mut self.config.gdrive_mod_url)
                             .desired_width(f32::INFINITY)
                             .margin(egui::vec2(8.0, 6.0))
@@ -1533,7 +1559,7 @@ impl LauncherApp {
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         if ui.add(Button::new(RichText::new("⬇ Update Mod (Google Drive)").size(13.0))
-                            .fill(GTA6_COLOR_BTN)
+                            .fill(COLOR_BTN)
                             .min_size(Vec2::new(200.0, 40.0))
                             .rounding(Rounding::same(6.0))
                             .stroke(Stroke::NONE)).clicked() {
@@ -1541,7 +1567,7 @@ impl LauncherApp {
                         }
                         ui.add_space(8.0);
                         if ui.add(Button::new(RichText::new("🔄 Reset Co-op Save").size(13.0))
-                            .fill(GTA6_COLOR_BTN)
+                            .fill(COLOR_BTN)
                             .min_size(Vec2::new(160.0, 40.0))
                             .rounding(Rounding::same(6.0))
                             .stroke(Stroke::NONE)).clicked() {
@@ -1554,13 +1580,13 @@ impl LauncherApp {
             if let Some(progress) = &self.install_progress {
                 ui.add_space(16.0);
                 Frame::none()
-                    .fill(GTA6_COLOR_CARD)
+                    .fill(COLOR_CARD)
                     .inner_margin(Margin::symmetric(16.0, 14.0))
                     .stroke(Stroke::new(1.0, Color32::from_rgb(0x2A, 0x2E, 0x4A)))
                     .rounding(Rounding::same(10.0))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("📊 INSTALL PROGRESS").size(13.0).strong().color(GTA6_COLOR_CYAN));
+                            ui.label(RichText::new("📊 INSTALL PROGRESS").size(13.0).strong().color(COLOR_ACCENT_PRIMARY));
                         });
                         ui.add_space(8.0);
                         ui.separator();
@@ -1576,21 +1602,21 @@ impl LauncherApp {
                                 ui.add(egui::ProgressBar::new(pct).text(format!("Downloading Mod: {:.1}%", pct * 100.0)));
                             }
                             InstallProgress::Extracting { step } => {
-                                ui.label(RichText::new(format!("Extracting: {}", step)).color(GTA6_COLOR_AMBER));
+                                ui.label(RichText::new(format!("Extracting: {}", step)).color(COLOR_WARNING));
                                 ui.add(egui::ProgressBar::new(0.5).text("Extracting..."));
                             }
                             InstallProgress::Installing { step } => {
-                                ui.label(RichText::new(format!("Installing: {}", step)).color(GTA6_COLOR_CYAN));
+                                ui.label(RichText::new(format!("Installing: {}", step)).color(COLOR_ACCENT_PRIMARY));
                                 ui.add(egui::ProgressBar::new(0.75).text("Installing..."));
                             }
                             InstallProgress::Verifying { file } => {
-                                ui.label(RichText::new(format!("Verifying: {}", file)).color(GTA6_COLOR_CYAN));
+                                ui.label(RichText::new(format!("Verifying: {}", file)).color(COLOR_ACCENT_PRIMARY));
                             }
                             InstallProgress::Complete(msg) => {
-                                ui.label(RichText::new(msg).color(GTA6_COLOR_SUCCESS).strong());
+                                ui.label(RichText::new(msg).color(COLOR_SUCCESS).strong());
                             }
                             InstallProgress::Error(msg) => {
-                                ui.label(RichText::new(msg).color(GTA6_COLOR_RED).strong());
+                                ui.label(RichText::new(msg).color(COLOR_ERROR).strong());
                             }
                         }
                     });
@@ -1604,13 +1630,13 @@ impl LauncherApp {
 
             // Current Version Card
             Frame::none()
-                .fill(GTA6_COLOR_CARD)
+                .fill(COLOR_CARD)
                 .inner_margin(Margin::symmetric(16.0, 14.0))
                 .stroke(Stroke::new(1.0, Color32::from_rgb(0x2A, 0x2E, 0x4A)))
                 .rounding(Rounding::same(10.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("📋 CURRENT VERSION").size(13.0).strong().color(GTA6_COLOR_CYAN));
+                        ui.label(RichText::new("📋 CURRENT VERSION").size(13.0).strong().color(COLOR_ACCENT_PRIMARY));
                     });
                     ui.add_space(8.0);
                     ui.separator();
@@ -1618,29 +1644,29 @@ impl LauncherApp {
 
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
-                            ui.label(RichText::new("Launcher:").color(GTA6_COLOR_CYAN));
-                            ui.label(RichText::new(format!("v{}", LAUNCHER_VERSION)).size(18.0).strong().color(GTA6_COLOR_TEXT));
+                            ui.label(RichText::new("Launcher:").color(COLOR_ACCENT_PRIMARY));
+                            ui.label(RichText::new(format!("v{}", LAUNCHER_VERSION)).size(18.0).strong().color(COLOR_TEXT));
                         });
                         ui.add_space(32.0);
                         ui.vertical(|ui| {
-                            ui.label(RichText::new("Installed:").color(GTA6_COLOR_CYAN));
-                            ui.label(RichText::new(if self.config.installed_version.is_empty() { "None" } else { &self.config.installed_version }).size(18.0).strong().color(if self.config.installed_version.is_empty() { GTA6_COLOR_MUTED } else { GTA6_COLOR_TEXT }));
+                            ui.label(RichText::new("Installed:").color(COLOR_ACCENT_PRIMARY));
+                            ui.label(RichText::new(if self.config.installed_version.is_empty() { "None" } else { &self.config.installed_version }).size(18.0).strong().color(if self.config.installed_version.is_empty() { COLOR_TEXT_MUTED } else { COLOR_TEXT }));
                         });
                         ui.add_space(32.0);
                         if let Some(release) = &self.latest_release {
                             ui.vertical(|ui| {
-                                ui.label(RichText::new("Latest:").color(GTA6_COLOR_AMBER));
-                                ui.label(RichText::new(&release.tag_name).size(18.0).strong().color(GTA6_COLOR_AMBER));
+                                ui.label(RichText::new("Latest:").color(COLOR_WARNING));
+                                ui.label(RichText::new(&release.tag_name).size(18.0).strong().color(COLOR_WARNING));
                             });
                         } else if self.update_checking {
                             ui.vertical(|ui| {
-                                ui.label(RichText::new("Latest:").color(GTA6_COLOR_AMBER));
+                                ui.label(RichText::new("Latest:").color(COLOR_WARNING));
                                 ui.spinner();
                             });
                         } else {
                             ui.vertical(|ui| {
-                                ui.label(RichText::new("Latest:").color(GTA6_COLOR_MUTED));
-                                ui.label(RichText::new("Not checked").size(18.0).color(GTA6_COLOR_MUTED));
+                                ui.label(RichText::new("Latest:").color(COLOR_TEXT_MUTED));
+                                ui.label(RichText::new("Not checked").size(18.0).color(COLOR_TEXT_MUTED));
                             });
                         }
                     });
@@ -1650,13 +1676,13 @@ impl LauncherApp {
 
             // Update Actions
             Frame::none()
-                .fill(GTA6_COLOR_CARD)
+                .fill(COLOR_CARD)
                 .inner_margin(Margin::symmetric(16.0, 14.0))
                 .stroke(Stroke::new(1.0, Color32::from_rgb(0x2A, 0x2E, 0x4A)))
                 .rounding(Rounding::same(10.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("🔄 UPDATE ACTIONS").size(13.0).strong().color(GTA6_COLOR_CYAN));
+                        ui.label(RichText::new("🔄 UPDATE ACTIONS").size(13.0).strong().color(COLOR_ACCENT_PRIMARY));
                     });
                     ui.add_space(8.0);
                     ui.separator();
@@ -1664,7 +1690,7 @@ impl LauncherApp {
 
                     ui.horizontal(|ui| {
                         if ui.add(Button::new(RichText::new("🔍 Check Now").size(13.0))
-                            .fill(GTA6_COLOR_CYAN)
+                            .fill(COLOR_ACCENT_PRIMARY)
                             .min_size(Vec2::new(140.0, 40.0))
                             .rounding(Rounding::same(6.0))
                             .stroke(Stroke::NONE)).clicked() {
@@ -1672,7 +1698,7 @@ impl LauncherApp {
                         }
                         ui.add_space(8.0);
                         if ui.add(Button::new(RichText::new("📝 Release Page").size(13.0))
-                            .fill(GTA6_COLOR_BTN)
+                            .fill(COLOR_BTN)
                             .min_size(Vec2::new(140.0, 40.0))
                             .rounding(Rounding::same(6.0))
                             .stroke(Stroke::NONE)).clicked() {
@@ -1680,7 +1706,7 @@ impl LauncherApp {
                         }
                         ui.add_space(8.0);
                         if self.latest_release.is_some() && ui.add(Button::new(RichText::new("⬇ Install Update").size(13.0))
-                            .fill(GTA6_COLOR_GREEN)
+                            .fill(COLOR_ACCENT_PRIMARY)
                             .min_size(Vec2::new(160.0, 40.0))
                             .rounding(Rounding::same(6.0))
                             .stroke(Stroke::NONE)).clicked() {
@@ -1688,7 +1714,7 @@ impl LauncherApp {
                         }
                         ui.add_space(8.0);
                         if ui.add(Button::new(RichText::new("⏭ Skip Version").size(13.0))
-                            .fill(GTA6_COLOR_BTN)
+                            .fill(COLOR_BTN)
                             .min_size(Vec2::new(160.0, 40.0))
                             .rounding(Rounding::same(6.0))
                             .stroke(Stroke::NONE)).clicked() {
@@ -1696,7 +1722,7 @@ impl LauncherApp {
                         }
                         ui.add_space(8.0);
                         if ui.add(Button::new(RichText::new("↩ Roll Back").size(13.0))
-                            .fill(GTA6_COLOR_BTN)
+                            .fill(COLOR_BTN)
                             .min_size(Vec2::new(160.0, 40.0))
                             .rounding(Rounding::same(6.0))
                             .stroke(Stroke::NONE)).clicked() {
@@ -1709,9 +1735,9 @@ impl LauncherApp {
                     ui.add_space(8.0);
 
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut self.config.auto_check, RichText::new("Check on Start").color(GTA6_COLOR_TEXT));
+                        ui.checkbox(&mut self.config.auto_check, RichText::new("Check on Start").color(COLOR_TEXT));
                         ui.add_space(24.0);
-                        ui.checkbox(&mut self.config.auto_install, RichText::new("Auto-Install Updates").color(GTA6_COLOR_TEXT));
+                        ui.checkbox(&mut self.config.auto_install, RichText::new("Auto-Install Updates").color(COLOR_TEXT));
                     });
                 });
 
@@ -1719,20 +1745,20 @@ impl LauncherApp {
 
             // Debug & Fail-safe
             Frame::none()
-                .fill(GTA6_COLOR_CARD)
+                .fill(COLOR_CARD)
                 .inner_margin(Margin::symmetric(16.0, 14.0))
                 .stroke(Stroke::new(1.0, Color32::from_rgb(0x2A, 0x2E, 0x4A)))
                 .rounding(Rounding::same(10.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("🛠 DEBUG & FAIL-SAFE").size(13.0).strong().color(GTA6_COLOR_CYAN));
+                        ui.label(RichText::new("🛠 DEBUG & FAIL-SAFE").size(13.0).strong().color(COLOR_ACCENT_PRIMARY));
                     });
                     ui.add_space(8.0);
                     ui.separator();
                     ui.add_space(10.0);
 
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut self.config.debug_overlay, RichText::new("In-Game Debug Panel (F9)").color(GTA6_COLOR_TEXT));
+                        ui.checkbox(&mut self.config.debug_overlay, RichText::new("In-Game Debug Panel (F9)").color(COLOR_TEXT));
                         ui.add_space(24.0);
                         ComboBox::from_id_salt("log_level")
                             .selected_text(&self.config.log_level)
@@ -1746,7 +1772,7 @@ impl LauncherApp {
                     ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         if ui.add(Button::new(RichText::new("🔄 Resync P2").size(13.0))
-                            .fill(GTA6_COLOR_CYAN)
+                            .fill(COLOR_ACCENT_PRIMARY)
                             .min_size(Vec2::new(160.0, 36.0))
                             .rounding(Rounding::same(6.0))
                             .stroke(Stroke::NONE)).clicked() {
@@ -1754,7 +1780,7 @@ impl LauncherApp {
                         }
                         ui.add_space(8.0);
                         if ui.add(Button::new(RichText::new("📋 Open coop-mod.log").size(13.0))
-                            .fill(GTA6_COLOR_BTN)
+                            .fill(COLOR_BTN)
                             .min_size(Vec2::new(180.0, 36.0))
                             .rounding(Rounding::same(6.0))
                             .stroke(Stroke::NONE)).clicked() {
@@ -1767,20 +1793,20 @@ impl LauncherApp {
             if let Some(release) = &self.latest_release {
                 ui.add_space(16.0);
                 Frame::none()
-                    .fill(GTA6_COLOR_CARD)
+                    .fill(COLOR_CARD)
                     .inner_margin(Margin::symmetric(16.0, 14.0))
                     .stroke(Stroke::new(1.0, Color32::from_rgb(0x2A, 0x2E, 0x4A)))
                     .rounding(Rounding::same(10.0))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("📜 RELEASE NOTES").size(13.0).strong().color(GTA6_COLOR_CYAN));
+                            ui.label(RichText::new("📜 RELEASE NOTES").size(13.0).strong().color(COLOR_ACCENT_PRIMARY));
                         });
                         ui.add_space(8.0);
                         ui.separator();
                         ui.add_space(10.0);
 
                         ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
-                            ui.label(RichText::new(&release.body).color(GTA6_COLOR_TEXT).size(12.0));
+                            ui.label(RichText::new(&release.body).color(COLOR_TEXT).size(12.0));
                         });
                     });
             }
@@ -1788,12 +1814,12 @@ impl LauncherApp {
     }
 
     fn render_log_panel(&mut self, ui: &mut egui::Ui) {
-        Frame::none().fill(GTA6_COLOR_INPUT).inner_margin(8.0).show(ui, |ui| {
+        Frame::none().fill(COLOR_INPUT).inner_margin(8.0).show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("ACTIVITY LOG").size(11.0).strong().color(GTA6_COLOR_CYAN));
+                ui.label(RichText::new("ACTIVITY LOG").size(11.0).strong().color(COLOR_ACCENT_PRIMARY));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if ui.add(Button::new(RichText::new("🗑 Clear").size(11.0))
-                        .fill(GTA6_COLOR_BTN)
+                        .fill(COLOR_BTN)
                         .min_size(Vec2::new(70.0, 24.0))
                         .rounding(Rounding::same(6.0))
                         .stroke(Stroke::NONE)).clicked() {
@@ -2167,7 +2193,7 @@ impl App for LauncherApp {
 
         TopBottomPanel::top("header").exact_height(72.0).show(ctx, |ui| {
             Frame::none()
-                .fill(GTA6_COLOR_HEADER)
+                .fill(COLOR_HEADER)
                 .inner_margin(Margin::symmetric(16.0, 12.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -2198,7 +2224,7 @@ impl App for LauncherApp {
 
         TopBottomPanel::top("status_bar").exact_height(36.0).show(ctx, |ui| {
             Frame::none()
-                .fill(GTA6_COLOR_CARD)
+                .fill(COLOR_CARD)
                 .inner_margin(Margin::symmetric(16.0, 6.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -2207,13 +2233,13 @@ impl App for LauncherApp {
                             if self.update_checking {
                                 ui.spinner();
                                 ui.add_space(8.0);
-                                ui.label(RichText::new("Checking updates...").size(10.0).color(GTA6_COLOR_AMBER));
+                                ui.label(RichText::new("Checking updates...").size(10.0).color(COLOR_WARNING));
                             } else if let Some(release) = &self.latest_release {
                                 let current = Version::parse(LAUNCHER_VERSION).unwrap_or_else(|_| Version::new(0,0,0));
                                 let latest = Version::parse(&release.tag_name.trim_start_matches('v')).unwrap_or_else(|_| Version::new(0,0,0));
                                 if latest > current {
                                     ui.label(RichText::new(format!("Update: {}", release.tag_name))
-                                        .size(10.0).color(GTA6_COLOR_AMBER).strong());
+                                        .size(10.0).color(COLOR_WARNING).strong());
                                 }
                             }
                         });
@@ -2222,12 +2248,12 @@ impl App for LauncherApp {
         });
 
         TopBottomPanel::bottom("log_panel").exact_height(160.0).resizable(true).show(ctx, |ui| {
-            Frame::none().fill(GTA6_COLOR_INPUT).inner_margin(8.0).show(ui, |ui| {
+            Frame::none().fill(COLOR_INPUT).inner_margin(8.0).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("ACTIVITY LOG").size(11.0).strong().color(GTA6_COLOR_CYAN));
+                    ui.label(RichText::new("ACTIVITY LOG").size(11.0).strong().color(COLOR_ACCENT_PRIMARY));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.add(Button::new(RichText::new("🗑 Clear").size(11.0))
-                            .fill(GTA6_COLOR_BTN)
+                            .fill(COLOR_BTN)
                             .min_size(Vec2::new(70.0, 24.0))
                             .rounding(Rounding::same(6.0))
                             .stroke(Stroke::NONE)).clicked() {
@@ -2283,62 +2309,62 @@ fn setup_theme(ctx: &EguiContext) {
 
     style.visuals = Visuals {
         dark_mode: true,
-        override_text_color: Some(GTA6_COLOR_TEXT),
-        window_fill: GTA6_COLOR_BG,
-        panel_fill: GTA6_COLOR_CARD,
-        window_stroke: Stroke::new(1.0, Color32::from_rgb(0x2A, 0x2E, 0x4A)),
+        override_text_color: Some(COLOR_TEXT),
+        window_fill: COLOR_BG,
+        panel_fill: COLOR_CARD,
+        window_stroke: bg_stroke,
         widgets: egui::style::Widgets {
             noninteractive: egui::style::WidgetVisuals {
-                bg_fill: GTA6_COLOR_CARD,
-                weak_bg_fill: GTA6_COLOR_INPUT,
+                bg_fill: COLOR_CARD,
+                weak_bg_fill: COLOR_INPUT,
                 bg_stroke,
-                fg_stroke: Stroke::new(1.0, GTA6_COLOR_TEXT),
+                fg_stroke: Stroke::new(1.0, COLOR_TEXT),
                 rounding: Rounding::same(6.0),
                 expansion: 0.0,
             },
             inactive: egui::style::WidgetVisuals {
-                bg_fill: GTA6_COLOR_BTN,
-                weak_bg_fill: GTA6_COLOR_INPUT,
+                bg_fill: COLOR_BTN,
+                weak_bg_fill: COLOR_INPUT,
                 bg_stroke,
-                fg_stroke: Stroke::new(1.0, GTA6_COLOR_TEXT),
+                fg_stroke: Stroke::new(1.0, COLOR_TEXT),
                 rounding: Rounding::same(6.0),
                 expansion: 0.0,
             },
             hovered: egui::style::WidgetVisuals {
-                bg_fill: GTA6_COLOR_BTN_HOVER,
-                weak_bg_fill: GTA6_COLOR_INPUT,
+                bg_fill: COLOR_BTN_HOVER,
+                weak_bg_fill: COLOR_INPUT,
                 bg_stroke,
-                fg_stroke: Stroke::new(1.0, GTA6_COLOR_TEXT),
+                fg_stroke: Stroke::new(1.0, COLOR_TEXT),
                 rounding: Rounding::same(6.0),
                 expansion: 1.0,
             },
             active: egui::style::WidgetVisuals {
-                bg_fill: GTA6_COLOR_HEADER,
-                weak_bg_fill: GTA6_COLOR_INPUT,
+                bg_fill: COLOR_HEADER,
+                weak_bg_fill: COLOR_INPUT,
                 bg_stroke,
                 fg_stroke: Stroke::new(1.0, Color32::WHITE),
                 rounding: Rounding::same(6.0),
                 expansion: 1.0,
             },
             open: egui::style::WidgetVisuals {
-                bg_fill: GTA6_COLOR_CARD,
-                weak_bg_fill: GTA6_COLOR_INPUT,
+                bg_fill: COLOR_CARD,
+                weak_bg_fill: COLOR_INPUT,
                 bg_stroke,
-                fg_stroke: Stroke::new(1.0, GTA6_COLOR_TEXT),
+                fg_stroke: Stroke::new(1.0, COLOR_TEXT),
                 rounding: Rounding::same(6.0),
                 expansion: 0.0,
             },
         },
         selection: egui::style::Selection {
-            bg_fill: GTA6_COLOR_HEADER,
-            stroke: Stroke::new(1.0, GTA6_COLOR_CYAN),
+            bg_fill: COLOR_HEADER,
+            stroke: Stroke::new(1.0, COLOR_ACCENT_PRIMARY),
         },
-        hyperlink_color: GTA6_COLOR_CYAN,
-        faint_bg_color: GTA6_COLOR_INPUT,
-        extreme_bg_color: GTA6_COLOR_BG,
-        code_bg_color: GTA6_COLOR_INPUT,
-        warn_fg_color: GTA6_COLOR_AMBER,
-        error_fg_color: GTA6_COLOR_RED,
+        hyperlink_color: COLOR_ACCENT_PRIMARY,
+        faint_bg_color: COLOR_INPUT,
+        extreme_bg_color: COLOR_BG,
+        code_bg_color: COLOR_INPUT,
+        warn_fg_color: COLOR_WARNING,
+        error_fg_color: COLOR_ERROR,
         ..Default::default()
     };
 
