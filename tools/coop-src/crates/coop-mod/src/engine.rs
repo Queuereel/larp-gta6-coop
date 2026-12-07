@@ -79,6 +79,13 @@ pub struct SharedBridge {
     pub local_dead: bool,
     /// PvP hits we landed on Player 2's puppet: (hit id, share of max health, fatal).
     pub outbound_hits: Vec<(u32, f32, bool)>,
+    /// Host: the newest traffic batch to send (taken by the network thread).
+    pub traffic_out: Option<Vec<TrafficEntry>>,
+    /// Joiner: host cars we got into (send a TrafficClaim for each).
+    pub traffic_claims_out: Vec<u16>,
+    /// Host: cars/pedestrians tracked; joiner: copies shown.
+    pub traffic_tracked: usize,
+    pub traffic_mirrors: usize,
 
     // Net -> Game
     pub role: Role,
@@ -103,6 +110,12 @@ pub struct SharedBridge {
     pub partner_story: bool,
     /// PvP hits Player 2 landed on us: (hit id, share of max health, fatal).
     pub inbound_hits: Vec<(u32, f32, bool)>,
+    /// Traffic sync on (coop.ini `traffic_sync`).
+    pub traffic_enabled: bool,
+    /// Joiner: the newest traffic batch from the host.
+    pub traffic_in: Option<Vec<TrafficEntry>>,
+    /// Host: cars the joiner took.
+    pub traffic_claims_in: Vec<u16>,
 }
 
 impl SharedBridge {
@@ -145,6 +158,10 @@ impl SharedBridge {
             outbound_transfers: Vec::new(),
             local_dead: false,
             outbound_hits: Vec::new(),
+            traffic_out: None,
+            traffic_claims_out: Vec::new(),
+            traffic_tracked: 0,
+            traffic_mirrors: 0,
 
             role: Role::Host,
             local_player_name: String::new(),
@@ -163,6 +180,9 @@ impl SharedBridge {
             pvp_enabled: true,
             partner_story: false,
             inbound_hits: Vec::new(),
+            traffic_enabled: true,
+            traffic_in: None,
+            traffic_claims_in: Vec::new(),
         }
     }
 

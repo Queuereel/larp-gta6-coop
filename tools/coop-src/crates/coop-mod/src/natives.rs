@@ -161,6 +161,18 @@ pub mod id {
     pub const SET_VEHICLE_STEER_BIAS: u64 = 0x1611_B03C_7B25_51EE;
     pub const TASK_LEAVE_ANY_VEHICLE: u64 = 0xC090_DDB8_AFB2_AB20;
 
+    // Traffic sync. IDs from upstream main (world_sync WIP), checked against this image: each
+    // handler sits in its namespace's alphabetical run between known neighbours, and the
+    // handlers read the argument layouts used below (vector, radius, model qword, flags dword
+    // -> 16-byte entity; GET_CLOSEST_PED writes a 16-byte entity, zeroed on a miss; the
+    // density multipliers take one float).
+    pub const GET_CLOSEST_VEHICLE: u64 = 0xC9BA_E7E4_AD0B_A2FC;
+    pub const GET_CLOSEST_PED: u64 = 0x5880_7E9B_3CC5_4789;
+    pub const SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x03D8_4ECC_9F9C_8B14;
+    pub const SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x6F1E_15F3_E06E_2BBB;
+    pub const SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0xC729_E2B5_0120_5689;
+    pub const SET_PED_DENSITY_MULTIPLIER_THIS_FRAME: u64 = 0x20E1_0293_D13A_DD21;
+
     // Map Blips
     pub const BLIP_ADD_FOR_COORDS: u64 = 0x0969_2FFD_AAB2_62AC;
     pub const BLIP_SET_ATTACHED_ENTITY: u64 = 0x6291_8CED_7CBC_0752;
@@ -693,6 +705,45 @@ impl NativeTable {
             id::SET_PED_INTO_VEHICLE,
             &[ped.a, ped.b, veh.a, veh.b, (seat as u32) as u64],
         );
+    }
+
+    /// The vehicle nearest `pos` within `radius` (any model), or `Entity::NONE`.
+    pub fn get_closest_vehicle(&self, pos: Vec3, radius: f32, flags: i32) -> Entity {
+        let p = pos.cells();
+        self.call(
+            id::GET_CLOSEST_VEHICLE,
+            &[p[0], p[1], radius.to_bits() as u64, 0, (flags as u32) as u64],
+        )
+        .map(|r| Entity { a: r[0], b: r[1] })
+        .unwrap_or(Entity::NONE)
+    }
+
+    /// The pedestrian nearest `pos` within `radius`, or `Entity::NONE`.
+    pub fn get_closest_ped(&self, pos: Vec3, radius: f32) -> Entity {
+        let p = pos.cells();
+        // The native writes the 16-byte entity here (zeroes on a miss).
+        let mut out = [0u64; 2];
+        let out_ptr = out.as_mut_ptr() as usize as u64;
+        let found = self
+            .call(
+                id::GET_CLOSEST_PED,
+                &[p[0], p[1], radius.to_bits() as u64, 1, 1, out_ptr, 0, 1, 0, (-1i32 as u32) as u64],
+            )
+            .is_some_and(|r| r[0] & 0xFF != 0);
+        if found {
+            Entity { a: out[0], b: out[1] }
+        } else {
+            Entity::NONE
+        }
+    }
+
+    /// No new ambient cars, parked cars or pedestrians this frame (traffic-sync joiner).
+    pub fn suppress_ambient_population_this_frame(&self) {
+        let zero = 0.0f32.to_bits() as u64;
+        let _ = self.call(id::SET_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, &[zero]);
+        let _ = self.call(id::SET_RANDOM_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, &[zero]);
+        let _ = self.call(id::SET_PARKED_VEHICLE_DENSITY_MULTIPLIER_THIS_FRAME, &[zero]);
+        let _ = self.call(id::SET_PED_DENSITY_MULTIPLIER_THIS_FRAME, &[zero]);
     }
 
     pub fn task_leave_any_vehicle(&self, ped: Entity) {

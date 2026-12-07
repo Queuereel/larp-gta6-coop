@@ -207,7 +207,38 @@ pub enum Packet {
         frac: f32,
         fatal: bool,
     },
+    /// Traffic sync (host -> joiner): the ambient cars and pedestrians around both players in
+    /// the host's world, newest state. Older mods ignore the kind.
+    TrafficBatch {
+        seq: u32,
+        entries: Vec<TrafficEntry>,
+    },
+    /// Traffic sync (joiner -> host): the joiner took this car (got in); the host stops
+    /// sending it and removes its own copy, so the car is not there twice.
+    TrafficClaim {
+        id: u16,
+    },
 }
+
+/// One ambient vehicle or pedestrian in the host's world.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrafficEntry {
+    /// The host's id for it, stable while the host keeps seeing it.
+    pub id: u16,
+    /// `TRAFFIC_PED`, `TRAFFIC_DEAD`.
+    pub flags: u8,
+    pub model_key: u64,
+    /// The driver's model for a vehicle (0 = nobody at the wheel).
+    pub driver_model: u64,
+    pub pos: [f32; 3],
+    pub vel: [f32; 3],
+    pub heading: f32,
+}
+
+pub const TRAFFIC_PED: u8 = 1 << 0;
+pub const TRAFFIC_DEAD: u8 = 1 << 1;
+/// Entries in one batch: keeps the datagram under a 1400-byte path MTU (47 bytes each).
+pub const MAX_TRAFFIC_ENTRIES: usize = 24;
 
 /// Save chunk payload size: keeps every datagram well under a 1400-byte path MTU.
 pub const MAX_SAVE_CHUNK: usize = 1024;
@@ -429,6 +460,25 @@ impl Packet {
                 buf.extend_from_slice(&frac.to_le_bytes());
                 buf.push(u8::from(*fatal));
             }
+            Packet::TrafficBatch { seq, entries } => {
+                buf.push(31);
+                buf.extend_from_slice(&seq.to_le_bytes());
+                let n = entries.len().min(MAX_TRAFFIC_ENTRIES);
+                buf.push(n as u8);
+                for e in &entries[..n] {
+                    buf.extend_from_slice(&e.id.to_le_bytes());
+                    buf.push(e.flags);
+                    buf.extend_from_slice(&e.model_key.to_le_bytes());
+                    buf.extend_from_slice(&e.driver_model.to_le_bytes());
+                    write_f32_array(&mut buf, &e.pos);
+                    write_f32_array(&mut buf, &e.vel);
+                    buf.extend_from_slice(&e.heading.to_le_bytes());
+                }
+            }
+            Packet::TrafficClaim { id } => {
+                buf.push(32);
+                buf.extend_from_slice(&id.to_le_bytes());
+            }
         }
         buf
     }
@@ -595,6 +645,33 @@ impl Packet {
                     fatal,
                 })
             }
+            31 => {
+                let seq = r.read_u32()?;
+                let n = r.read_u8()? as usize;
+                if n > MAX_TRAFFIC_ENTRIES {
+                    return Err(DecodeError::TooManyItems(n));
+                }
+                let mut entries = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let e = TrafficEntry {
+                        id: r.read_u16()?,
+                        flags: r.read_u8()?,
+                        model_key: r.read_u64()?,
+                        driver_model: r.read_u64()?,
+                        pos: r.read_f32x3()?,
+                        vel: r.read_f32x3()?,
+                        heading: r.read_f32()?,
+                    };
+                    // A NaN or infinite number would throw the copy across the map: skip it.
+                    let finite = e.pos.iter().chain(e.vel.iter()).all(|v| v.is_finite())
+                        && e.heading.is_finite();
+                    if finite && e.model_key != 0 {
+                        entries.push(e);
+                    }
+                }
+                Ok(Packet::TrafficBatch { seq, entries })
+            }
+            32 => Ok(Packet::TrafficClaim { id: r.read_u16()? }),
             other => Err(DecodeError::UnknownKind(other)),
         }
     }
@@ -860,5 +937,61 @@ mod tests {
             Packet::PlayerState(got) => assert_eq!(got.flags & FLAG_DEAD, FLAG_DEAD),
             other => panic!("wrong packet {:?}", other),
         }
+    }
+
+    fn traffic_entry(id: u16) -> TrafficEntry {
+        TrafficEntry {
+            id,
+            flags: if id % 2 == 0 { TRAFFIC_PED } else { 0 },
+            model_key: 0x1000 + u64::from(id),
+            driver_model: if id % 2 == 0 { 0 } else { 0x2000 },
+            pos: [100.0 + f32::from(id), -50.0, 12.5],
+            vel: [3.0, -1.0, 0.0],
+            heading: 1.25,
+        }
+    }
+
+    #[test]
+    fn a_full_traffic_batch_roundtrips_and_fits_one_datagram() {
+        let batch = Packet::TrafficBatch {
+            seq: 9,
+            entries: (0..MAX_TRAFFIC_ENTRIES as u16).map(traffic_entry).collect(),
+        };
+        let bytes = batch.encode();
+        assert!(bytes.len() <= 1400, "{} bytes", bytes.len());
+        assert_eq!(Packet::decode(&bytes).unwrap(), batch);
+
+        let claim = Packet::TrafficClaim { id: 513 };
+        assert_eq!(Packet::decode(&claim.encode()).unwrap(), claim);
+    }
+
+    #[test]
+    fn traffic_batch_drops_broken_entries_and_caps_its_size() {
+        let mut bad = traffic_entry(1);
+        bad.pos[0] = f32::NAN;
+        let mut no_model = traffic_entry(2);
+        no_model.model_key = 0;
+        let batch = Packet::TrafficBatch {
+            seq: 1,
+            entries: vec![bad, traffic_entry(3), no_model],
+        };
+        match Packet::decode(&batch.encode()).unwrap() {
+            Packet::TrafficBatch { entries, .. } => assert_eq!(entries, vec![traffic_entry(3)]),
+            other => panic!("wrong packet {:?}", other),
+        }
+
+        // Extra entries are not sent, and a forged count is refused.
+        let big = Packet::TrafficBatch {
+            seq: 2,
+            entries: (0..40).map(traffic_entry).collect(),
+        };
+        match Packet::decode(&big.encode()).unwrap() {
+            Packet::TrafficBatch { entries, .. } => assert_eq!(entries.len(), MAX_TRAFFIC_ENTRIES),
+            other => panic!("wrong packet {:?}", other),
+        }
+        let mut forged = Packet::TrafficBatch { seq: 3, entries: vec![] }.encode();
+        let last = forged.len() - 1;
+        forged[last] = 200;
+        assert_eq!(Packet::decode(&forged), Err(DecodeError::TooManyItems(200)));
     }
 }

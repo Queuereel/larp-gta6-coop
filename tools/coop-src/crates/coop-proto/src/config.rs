@@ -36,6 +36,9 @@ pub struct CoopConfig {
     /// How the other player is shown: `false` = a freshly spawned ped of their model (always
     /// drawn), `true` = the game's own story Jason/Lucia (the game may keep that one hidden).
     pub partner_story: bool,
+    /// Traffic sync: the host sends its cars and pedestrians around both players and the
+    /// joiner shows copies of them instead of its own traffic.
+    pub traffic_sync: bool,
     /// Hotkeys as Windows virtual-key codes (0 = off). Defaults avoid larp's own F5-F10 keys.
     pub key_menu: u8,
     pub key_debug: u8,
@@ -130,6 +133,7 @@ impl Default for CoopConfig {
             log_level: LogLevel::Info,
             pvp: true,
             partner_story: false,
+            traffic_sync: true,
             key_menu: DEFAULT_KEY_MENU,
             key_debug: DEFAULT_KEY_DEBUG,
             key_cash: DEFAULT_KEY_CASH,
@@ -250,6 +254,7 @@ impl CoopConfig {
                     _ => {}
                 },
                 "pvp" | "friendly_fire" => cfg.pvp = is_on(val),
+                "traffic_sync" | "world_sync" => cfg.traffic_sync = is_on(val),
                 "partner_body" | "p2_body" => match val.to_ascii_lowercase().as_str() {
                     "story" | "character" | "perschar" => cfg.partner_story = true,
                     "spawned" | "spawn" | "ped" | "npc" | "model" => cfg.partner_story = false,
@@ -308,6 +313,7 @@ impl CoopConfig {
         };
         let pvp = if self.pvp { "on" } else { "off" };
         let body = if self.partner_story { "story" } else { "spawned" };
+        let traffic = if self.traffic_sync { "on" } else { "off" };
         format!(
             "; larp 2-Player Free-Roam Co-op configuration\r\n\
              ; Press {menu} in-game to open the Co-op Menu (Connect / Disconnect / Characters / Clothes / Cars / Cash).\r\n\
@@ -330,6 +336,9 @@ impl CoopConfig {
              ; partner_body = spawned (a new ped of their model, always visible) or story\r\n\
              ; (the game's own Jason/Lucia; the game may keep that one hidden).\r\n\
              partner_body = {body}\r\n\
+             ; traffic_sync = on: the joiner sees the host's cars and pedestrians instead of\r\n\
+             ; its own (the host's setting decides whether they are sent).\r\n\
+             traffic_sync = {traffic}\r\n\
              \r\n\
              ; Hotkeys (F1-F12, Insert, Delete, Home, End, PageUp, PageDown, Num0-Num9, A-Z, none).\r\n\
              ; larp itself uses F5-F10, so leave those alone.\r\n\
@@ -423,14 +432,16 @@ log_level = debug
         let old = CoopConfig::parse("role = join\nhost = 192.168.1.50:27960\n");
         assert!(old.pvp);
         assert!(!old.partner_story);
+        assert!(old.traffic_sync);
         assert_eq!(old.key_menu, DEFAULT_KEY_MENU);
         assert_eq!(key_name(old.key_menu), "F4");
 
         let cfg = CoopConfig::parse(
             "pvp = off\npartner_body = story\nmenu_key = insert\ndebug_key = F11\n\
-             cash_key = none\ncar_key = num7\nlog_key = K\n",
+             cash_key = none\ncar_key = num7\nlog_key = K\ntraffic_sync = off\n",
         );
         assert!(!cfg.pvp);
+        assert!(!cfg.traffic_sync);
         assert!(cfg.partner_story);
         assert_eq!(cfg.key_menu, 0x2D);
         assert_eq!(cfg.key_debug, 0x7A);
