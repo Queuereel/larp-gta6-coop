@@ -1,7 +1,0 @@
-[package]
-name = "coop-proto"
-version = "0.1.0"
-edition = "2021"
-description = "Shared UDP P2P protocol, jitter buffer, INI config, and UPnP IGD helper for larp co-op"
-
-[dependencies]

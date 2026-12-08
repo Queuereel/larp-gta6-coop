@@ -1,19 +1,2 @@
-﻿/target/
-tools/coop-src/target/
-cache/
-data/
-data-coop/
-logs/
-dist/
-backups/
-game-dir.txt
-launcher-state.ini
-options.ini
-*.exe
-*.dll
-*.zip
-*.log
-
-# coop-fix: the prebuilt mod DLL is shipped so friends can just pull
-!prebuilt/coop_mod.dll
-prebuilt/install-path.txt
+/target
+/dist
